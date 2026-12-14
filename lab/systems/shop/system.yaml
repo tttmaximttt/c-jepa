@@ -1,0 +1,38 @@
+# System A: e-commerce. Dominant behaviour: database contention on the write path.
+system_id: shop
+description: "API -> Order service -> PostgreSQL"
+dominant_behavior: database_contention
+entrypoint: api
+components:
+  - name: api
+    kind: api
+    block: cjepa-service
+    cpus: 1.0
+    mem_mb: 256
+    config:
+      HTTP_MAX_CONCURRENCY: "256"
+      HTTP_CLIENT_MAX_CONNS: "64"
+      CPU_WORK_US: "200"
+  - name: orders
+    kind: service
+    block: cjepa-service
+    cpus: 1.0
+    mem_mb: 256
+    replicas: 1
+    config:
+      HTTP_MAX_CONCURRENCY: "64"
+      CPU_WORK_US: "300"
+      DB_POOL_SIZE: "10"
+      DB_ROWS_SCAN: "10"
+  - name: postgres
+    kind: postgres
+    block: postgres:16
+    cpus: 2.0
+    mem_mb: 1024
+    config:
+      MAX_CONNECTIONS: "100"
+      SHARED_BUFFERS_MB: "128"
+      SYNCHRONOUS_COMMIT: "on"
+edges:
+  - {src: api, dst: orders, kind: http}
+  - {src: orders, dst: postgres, kind: sql}

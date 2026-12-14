@@ -1,0 +1,67 @@
+name: cjepa-events
+include:
+  - ../../common/compose.yml
+
+x-service: &service
+  build: ../../service
+  image: cjepa-service:dev
+
+services:
+  kafka:
+    image: apache/kafka:3.9.0
+    cpus: ${KAFKA_CPUS:?}
+    mem_limit: ${KAFKA_MEM_MB:?}m
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: ${KAFKA_NUM_PARTITIONS:?}
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+
+  api:
+    <<: *service
+    ports: ["8080:8080"]
+    depends_on:
+      kafka: {condition: service_healthy}
+    cpus: ${API_CPUS:?}
+    mem_limit: ${API_MEM_MB:?}m
+    environment:
+      SERVICE_NAME: api
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_TOPIC: events
+      HTTP_MAX_CONCURRENCY: ${API_HTTP_MAX_CONCURRENCY:?}
+      CPU_WORK_US: ${API_CPU_WORK_US:?}
+      KAFKA_BATCH_SIZE: ${API_KAFKA_BATCH_SIZE:?}
+      KAFKA_LINGER_MS: ${API_KAFKA_LINGER_MS:?}
+
+  worker:
+    <<: *service
+    depends_on:
+      kafka: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+    cpus: ${WORKER_CPUS:?}
+    mem_limit: ${WORKER_MEM_MB:?}m
+    deploy:
+      replicas: ${WORKER_REPLICAS:?}
+    environment:
+      SERVICE_NAME: worker
+      ROLE: worker
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_TOPIC: events
+      KAFKA_GROUP: workers
+      PG_DSN: postgres://cjepa:cjepa@postgres:5432/cjepa
+      WORKER_CONCURRENCY: ${WORKER_WORKER_CONCURRENCY:?}
+      CPU_WORK_US: ${WORKER_CPU_WORK_US:?}
+      DB_POOL_SIZE: ${WORKER_DB_POOL_SIZE:?}

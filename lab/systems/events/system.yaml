@@ -1,0 +1,46 @@
+# System B: event processing. Dominant behaviour: queuing and backpressure.
+system_id: events
+description: "API -> Kafka -> Workers -> PostgreSQL"
+dominant_behavior: queuing_backpressure
+entrypoint: api
+components:
+  - name: api
+    kind: api
+    block: cjepa-service
+    cpus: 1.0
+    mem_mb: 256
+    config:
+      HTTP_MAX_CONCURRENCY: "256"
+      CPU_WORK_US: "200"
+      KAFKA_BATCH_SIZE: "100"
+      KAFKA_LINGER_MS: "10"
+  - name: kafka
+    kind: kafka
+    block: apache/kafka:3.9
+    cpus: 1.0
+    mem_mb: 1024
+    config:
+      NUM_PARTITIONS: "3"
+  - name: worker
+    kind: worker
+    block: cjepa-service
+    cpus: 1.0
+    mem_mb: 256
+    replicas: 1
+    config:
+      WORKER_CONCURRENCY: "4"
+      CPU_WORK_US: "500"
+      DB_POOL_SIZE: "10"
+  - name: postgres
+    kind: postgres
+    block: postgres:16
+    cpus: 2.0
+    mem_mb: 1024
+    config:
+      MAX_CONNECTIONS: "100"
+      SHARED_BUFFERS_MB: "128"
+      SYNCHRONOUS_COMMIT: "on"
+edges:
+  - {src: api, dst: kafka, kind: produce}
+  - {src: kafka, dst: worker, kind: consume}
+  - {src: worker, dst: postgres, kind: sql}

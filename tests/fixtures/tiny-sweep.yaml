@@ -1,0 +1,20 @@
+sweep_id: tiny
+systems: [shop, events, catalog]
+seed: 1
+repeats: 2
+control_fraction: 0.2
+protocol: {warmup_s: 1, window_s: 10, settle_s: 1, step_s: 5, reset: true}
+workloads:
+  - {family: steady, rps: 100, read_ratio: 0.8}
+  - {family: write_heavy, rps: 100, read_ratio: 0.3}
+sampling: {mode: random, groups_per_workload: 6, max_interventions: 2, composite_prob: 0.5}
+interventions:
+  "*":
+    - {type: resource, component: postgres, parameter: cpus, values: [0.5, 1.0, 4.0]}
+    - {type: configuration, component: api, parameter: CPU_WORK_US, values: [100, 800]}
+  shop:
+    - {type: configuration, component: orders, parameter: DB_POOL_SIZE, values: [2, 10, 50]}
+  events:
+    - {type: configuration, component: worker, parameter: WORKER_CONCURRENCY, values: [1, 4, 16]}
+  catalog:
+    - {type: configuration, component: api, parameter: CACHE_TTL_S, values: [1, 30, 120]}
