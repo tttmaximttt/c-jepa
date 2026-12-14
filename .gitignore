@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+
+# Data and run artifacts (large; never commit)
+data/raw/
+data/processed/
+runs/
+*.parquet
+!tests/fixtures/*.parquet
+
+# Lab
+lab/**/override.generated.yml
+lab/service/bin/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
