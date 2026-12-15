@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # Every application component is a cjepa-service on :8080. Targets that do not
+  # exist in the running system are simply down and ignored by the runner.
+  - job_name: cjepa
+    dns_sd_configs:
+      - names: [api, orders, catalog, worker]
+        type: A
+        port: 8080
+        refresh_interval: 5s
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]

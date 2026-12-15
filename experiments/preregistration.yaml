@@ -1,0 +1,76 @@
+# Pre-registered evaluation plan. Written before any model is trained; change it only
+# with a dated note in the changelog at the bottom, never after seeing test results.
+
+hypothesis: >
+  Code-JEPA succeeds if action-conditioned latent predictive learning improves
+  intervention-effect prediction, or reduces calibration requirements, on previously
+  unseen software systems compared with equivalently pretrained supervised models.
+
+outcomes:
+  engineering: the lab reliably generates intervention datasets (controls show a stable noise floor)
+  predictive: learned models beat the no-change baseline on held-out systems
+  scientific: the JEPA objective adds measurable value over the identical supervised GNN
+
+target: effect at the system entrypoint, delta = after - before
+  # headline: d log1p(p95 latency); also p50, error rate, throughput (features.TARGETS)
+
+main_experiment:
+  name: leave-one-system-out transfer with calibration budgets
+  rotations:
+    - {pretrain: [shop, events], held_out: catalog}
+    - {pretrain: [shop, catalog], held_out: events}
+    - {pretrain: [events, catalog], held_out: shop}
+  calibration_budgets: [0, 5, 10, 25, 50, 100, 250]
+  seeds: [0, 1, 2, 3, 4]
+  test_set: fixed 40% of held-out experiment groups, identical across budgets
+  models:
+    - {name: no_change, regime: none}
+    - {name: xgboost, regime: target_only}   # trained on available target-system data
+    - {name: xgboost, regime: pooled}
+    - {name: mlp, regime: target_only}
+    - {name: mlp, regime: pooled}
+    - {name: gnn, regime: target_only}       # GNN trained from scratch
+    - {name: gnn, regime: pretrain_adapt}    # pretrained supervised GNN
+    - {name: code_jepa, regime: pretrain_adapt}
+  zero_shot_rule: at budget 0 only pooled / pretrain_adapt / no_change are evaluated
+
+ablation:
+  # Same backbone, inputs, splits and tuning budget; only the loss differs.
+  # L_total = L_supervised + lambda_jepa * L_jepa + lambda_reg * L_reg
+  variants:
+    - {name: gnn, supervised: true, jepa: false, regularizer: false}
+    - {name: gnn_reg, supervised: true, jepa: false, regularizer: true}
+    - {name: gnn_jepa, supervised: true, jepa: true, regularizer: false}
+    - {name: code_jepa, supervised: true, jepa: true, regularizer: true}
+  tuning_budget: same number of hyperparameter trials per variant, tuned on source systems only
+  monitor: embedding per-dim std and effective rank every epoch (models.collapse)
+
+secondary_splits:
+  - compositional: train on single interventions, test on unseen combinations
+  - workload: hold out the write_heavy family
+  - value_range: hold out extreme knob values (e.g. DB_POOL_SIZE=2 and 50)
+  - group_random: sanity check only, never reported as a headline
+
+metrics:
+  - mae_d_log_p95 (headline), with group-bootstrap 95% CI
+  - mae_p95_ms (absolute after-latency, ms)
+  - direction_acc with deadband = 2 x control noise floor
+  - slo_f1 at 200 ms
+  - runs_to_reach: calibration runs needed to match the supervised GNN's accuracy
+
+success_criteria:   # proposed research targets, not expected results
+  p95_mae_improvement_vs_supervised_gnn: ">= 10%"
+  fewer_calibration_runs_for_equal_accuracy: ">= 30%"
+  direction_of_change_accuracy: ">= 80%"
+  transfer_improvement: "at least 2 of 3 held-out systems"
+  reproducibility: "5 random seeds; report per-system results and uncertainty intervals"
+
+leakage_rules:
+  - one experiment group (all repeats of a planned run) never spans train and test
+  - telemetry windows of one run are never split
+  - hyperparameters are tuned on source systems only
+
+caveat: three systems give preliminary evidence; broad generalization claims need more independent systems.
+
+changelog:
+  - 2026-12-14: initial version

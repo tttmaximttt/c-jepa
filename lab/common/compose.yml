@@ -1,0 +1,55 @@
+# Components shared by all three systems: PostgreSQL, observability and the load generator.
+# Included from each lab/systems/<id>/compose.yml. Variables come from the env file the
+# runner generates (see `cjepa lab env <system>`); every intervenable knob is a variable.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: cjepa
+      POSTGRES_PASSWORD: cjepa
+      POSTGRES_DB: cjepa
+    command:
+      - postgres
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:?}
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS_MB:?}MB
+      - -c
+      - synchronous_commit=${POSTGRES_SYNCHRONOUS_COMMIT:?}
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    cpus: ${POSTGRES_CPUS:?}
+    mem_limit: ${POSTGRES_MEM_MB:?}m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cjepa -d cjepa"]
+      interval: 2s
+      timeout: 2s
+      retries: 60
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+  # Container CPU/memory for every component, datastores included. Works with Docker
+  # Engine inside WSL2; with Docker Desktop the cgroup mounts may differ.
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    privileged: true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    command: ["--docker_only=true", "--housekeeping_interval=2s"]
+
+  k6:
+    image: grafana/k6:0.56.0
+    profiles: ["load"]
+    volumes:
+      - ../load:/scripts:ro

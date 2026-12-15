@@ -1,0 +1,60 @@
+name: cjepa-catalog
+include:
+  - ../../common/compose.yml
+
+x-service: &service
+  build: ../../service
+  image: cjepa-service:dev
+
+services:
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - ${REDIS_MAXMEMORY_MB:?}mb
+      - --maxmemory-policy
+      - ${REDIS_MAXMEMORY_POLICY:?}
+    cpus: ${REDIS_CPUS:?}
+    mem_limit: ${REDIS_MEM_MB:?}m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
+  api:
+    <<: *service
+    ports: ["8080:8080"]
+    depends_on:
+      redis: {condition: service_healthy}
+    cpus: ${API_CPUS:?}
+    mem_limit: ${API_MEM_MB:?}m
+    environment:
+      SERVICE_NAME: api
+      REDIS_ADDR: redis:6379
+      DOWNSTREAM_URLS: http://catalog:8080/work
+      HTTP_MAX_CONCURRENCY: ${API_HTTP_MAX_CONCURRENCY:?}
+      HTTP_CLIENT_MAX_CONNS: ${API_HTTP_CLIENT_MAX_CONNS:?}
+      CPU_WORK_US: ${API_CPU_WORK_US:?}
+      CACHE_ENABLED: ${API_CACHE_ENABLED:?}
+      CACHE_TTL_S: ${API_CACHE_TTL_S:?}
+
+  catalog:
+    <<: *service
+    depends_on:
+      postgres: {condition: service_healthy}
+    cpus: ${CATALOG_CPUS:?}
+    mem_limit: ${CATALOG_MEM_MB:?}m
+    deploy:
+      replicas: ${CATALOG_REPLICAS:?}
+    environment:
+      SERVICE_NAME: catalog
+      PG_DSN: postgres://cjepa:cjepa@postgres:5432/cjepa
+      HTTP_MAX_CONCURRENCY: ${CATALOG_HTTP_MAX_CONCURRENCY:?}
+      CPU_WORK_US: ${CATALOG_CPU_WORK_US:?}
+      DB_POOL_SIZE: ${CATALOG_DB_POOL_SIZE:?}
+      DB_ROWS_SCAN: ${CATALOG_DB_ROWS_SCAN:?}
