@@ -312,24 +312,20 @@ func (a *App) runWorker(ctx context.Context) {
 		}
 	}()
 
+	tracker := newOffsetTracker()
+	commits := make(chan kafka.Message, 1024)
+	go a.commitLoop(ctx, reader, commits)
+
 	msgs := make(chan kafka.Message, a.cfg.WorkerConcurrency)
 	for i := 0; i < a.cfg.WorkerConcurrency; i++ {
 		go func() {
 			for m := range msgs {
-				start := time.Now()
-				inflight.Inc()
-				err := a.process(ctx, "write", string(m.Key))
-				inflight.Dec()
-				status := "ok"
-				if err != nil {
-					status = "error"
+				if !a.processWithRetry(ctx, m) {
+					continue // shutting down: leave it uncommitted so it is redelivered
 				}
-				messagesProcessed.WithLabelValues(status).Inc()
-				requestDuration.WithLabelValues("consume").Observe(time.Since(start).Seconds())
-				if ns, perr := strconv.ParseInt(string(m.Value), 10, 64); perr == nil {
-					messageE2E.Observe(time.Since(time.Unix(0, ns)).Seconds())
+				if last, ok := tracker.Complete(m); ok {
+					commits <- last
 				}
-				_ = reader.CommitMessages(ctx, m)
 			}
 		}()
 	}
@@ -344,7 +340,62 @@ func (a *App) runWorker(ctx context.Context) {
 			time.Sleep(time.Second)
 			continue
 		}
+		tracker.Add(m)
 		msgs <- m
+	}
+}
+
+// processWithRetry retries a failed message (e.g. Postgres restarting) with capped
+// exponential backoff until it succeeds. It returns false only on shutdown, in which
+// case the message must not be committed.
+func (a *App) processWithRetry(ctx context.Context, m kafka.Message) bool {
+	start := time.Now()
+	backoff := 50 * time.Millisecond
+	for {
+		inflight.Inc()
+		err := a.process(ctx, "write", string(m.Key))
+		inflight.Dec()
+		if err == nil {
+			messagesProcessed.WithLabelValues("ok").Inc()
+			requestDuration.WithLabelValues("consume").Observe(time.Since(start).Seconds())
+			if ns, perr := strconv.ParseInt(string(m.Value), 10, 64); perr == nil {
+				messageE2E.Observe(time.Since(time.Unix(0, ns)).Seconds())
+			}
+			return true
+		}
+		messagesProcessed.WithLabelValues("error").Inc()
+		messageRetries.Inc()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(backoff):
+		}
+		if backoff < 2*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+// commitLoop is the only goroutine that commits, so commits per partition are
+// monotonic. Failed commits are counted and logged; a later commit of a higher offset
+// covers them.
+func (a *App) commitLoop(ctx context.Context, reader *kafka.Reader, commits <-chan kafka.Message) {
+	committed := map[int]int64{}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case m := <-commits:
+			if prev, ok := committed[m.Partition]; ok && m.Offset <= prev {
+				continue
+			}
+			if err := reader.CommitMessages(ctx, m); err != nil {
+				commitErrors.Inc()
+				log.Printf("commit partition=%d offset=%d: %v", m.Partition, m.Offset, err)
+				continue
+			}
+			committed[m.Partition] = m.Offset
+		}
 	}
 }
 

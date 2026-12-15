@@ -132,13 +132,32 @@ def collect_state(
     )
 
 
-def k6_window_metrics(csv_path: Path, start: datetime, end: datetime) -> dict[str, float]:
-    """Client-side metrics for [start, end) from k6's ``--out csv`` file."""
+def _read_k6(csv_path: Path):
     import pandas as pd
 
     opener = gzip.open if csv_path.suffix == ".gz" else open
     with opener(csv_path, "rt") as f:
-        df = pd.read_csv(f, usecols=["metric_name", "timestamp", "metric_value"])
+        return pd.read_csv(f, usecols=["metric_name", "timestamp", "metric_value"])
+
+
+def k6_coverage_ok(csv_path: Path, start: datetime, end: datetime, max_gap_s: float = 5.0) -> bool:
+    """True if k6 sent requests throughout [start, end): no gap longer than
+    ``max_gap_s`` at the start, the end or in between."""
+    if not csv_path.exists():
+        return False
+    df = _read_k6(csv_path)
+    t0, t1 = start.timestamp(), end.timestamp()
+    ts = np.sort(df[(df.metric_name == "http_reqs") & (df.timestamp >= t0) & (df.timestamp < t1)]
+                 .timestamp.to_numpy(dtype=float))
+    if ts.size == 0:
+        return False
+    edges = np.concatenate([[t0], ts, [t1]])
+    return bool(np.diff(edges).max() <= max_gap_s)
+
+
+def k6_window_metrics(csv_path: Path, start: datetime, end: datetime) -> dict[str, float]:
+    """Client-side metrics for [start, end) from k6's ``--out csv`` file."""
+    df = _read_k6(csv_path)
     t0, t1 = start.timestamp(), end.timestamp()
     df = df[(df.timestamp >= t0) & (df.timestamp < t1)]
     dur = df[df.metric_name == "http_req_duration"].metric_value

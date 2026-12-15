@@ -30,7 +30,13 @@ from cjepa.lab.systems import (
     load_system,
     render_env,
 )
-from cjepa.runner.collect import PromClient, collect_state, k6_window_metrics, utcnow
+from cjepa.runner.collect import (
+    PromClient,
+    collect_state,
+    k6_coverage_ok,
+    k6_window_metrics,
+    utcnow,
+)
 from cjepa.runner.sweep import PlannedRun, SweepSpec
 from cjepa.schema import observations as M
 from cjepa.schema.experiment import ExperimentRecord, Protocol, RunStatus
@@ -40,6 +46,10 @@ log = logging.getLogger(__name__)
 
 # Before-window stability rule: coefficient of variation of the entrypoint's RPS series.
 MAX_BEFORE_RPS_CV = 0.15
+# k6 runs with a generous upper bound and is stopped explicitly after the after-window,
+# so slow recreations can never end the load early.
+K6_MAX_EXTRA_S = 1800
+K6_OK_EXIT_CODES = (0, 99, 105)  # ok, thresholds crossed, stopped by signal
 
 
 @dataclass
@@ -52,16 +62,19 @@ class Compose:
     def _base(self) -> list[str]:
         return ["docker", "compose", "-f", str(compose_file(self.system_id)), "--env-file", str(self.env_file)]
 
-    def run(self, *args: str, background: bool = False) -> subprocess.Popen | None:
-        cmd = self._base() + list(args)
-        self.commands.append(shlex.join(cmd))
-        log.info("$ %s", shlex.join(cmd))
-        if self.dry_run:
-            return None
-        if background:
-            return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        subprocess.run(cmd, check=True)
+    def run(self, *args: str, background: bool = False, check: bool = True) -> subprocess.Popen | None:
+        return _exec(self._base() + list(args), self.commands, self.dry_run, background, check)
+
+
+def _exec(cmd: list[str], commands: list[str], dry_run: bool, background: bool = False, check: bool = True):
+    commands.append(shlex.join(cmd))
+    log.info("$ %s", shlex.join(cmd))
+    if dry_run:
         return None
+    if background:
+        return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    subprocess.run(cmd, check=check)
+    return None
 
 
 def _git_sha() -> str | None:
@@ -81,26 +94,41 @@ class Executor:
         self.prom = PromClient(prom_url)
         self.dry_run = dry_run
         self.git_sha = _git_sha()
+        self.commands: list[str] = []
+        # The compose project that currently owns the host ports (8080, 9090).
+        self._active: Compose | None = None
 
     def _sleep(self, seconds: float) -> None:
         if not self.dry_run:
             time.sleep(seconds)
 
+    def _compose(self, system_id: str, env_file: Path) -> Compose:
+        return Compose(system_id, env_file, self.dry_run, self.commands)
+
     def done_run_ids(self) -> set[str]:
         return {p.stem for p in (self.out_dir / "records").glob("*.parquet")}
+
+    def teardown(self) -> None:
+        """Stop the active project (all its containers and volumes). Safe to call twice."""
+        if self._active is not None:
+            self._active.run("down", "-v", "--remove-orphans", check=False)
+            self._active = None
 
     def run_all(self, runs: list[PlannedRun]) -> None:
         done = self.done_run_ids()
         built: set[str] = set()
-        for r in runs:
-            if r.run_id in done:
-                log.info("skip %s (done)", r.run_id)
-                continue
-            if r.system_id not in built and not self.dry_run:
-                env_file = self._write_env(r, baseline_env(load_system(r.system_id)), "build")
-                Compose(r.system_id, env_file).run("build")
-                built.add(r.system_id)
-            self.run_one(r)
+        try:
+            for r in runs:
+                if r.run_id in done:
+                    log.info("skip %s (done)", r.run_id)
+                    continue
+                if r.system_id not in built:
+                    env_file = self._write_env(r, baseline_env(load_system(r.system_id)), "build")
+                    self._compose(r.system_id, env_file).run("build")
+                    built.add(r.system_id)
+                self.run_one(r)
+        finally:
+            self.teardown()
 
     def _run_dir(self, r: PlannedRun) -> Path:
         d = self.out_dir / "runs" / r.run_id
@@ -118,24 +146,29 @@ class Executor:
         run_dir = self._run_dir(r)
         env0 = baseline_env(system)
         env1, touched = apply_interventions(system, env0, r.interventions)
-        env0_file = self._write_env(r, env0, "before")
-        env1_file = self._write_env(r, env1, "after")
-        c0 = Compose(r.system_id, env0_file, self.dry_run)
-        c1 = Compose(r.system_id, env1_file, self.dry_run, c0.commands)
+        c0 = self._compose(r.system_id, self._write_env(r, env0, "before"))
+        c1 = self._compose(r.system_id, self._write_env(r, env1, "after"))
+        k6_name = f"cjepa-k6-{r.run_id}"
 
         started = utcnow()
         status = RunStatus.ok
         notes = ""
+        before = after = None
+        k6 = None
         try:
+            # Another system's project still holds the host ports: stop it first.
+            if self._active is not None and self._active.system_id != r.system_id:
+                self.teardown()
             if p.reset:
                 c0.run("down", "-v", "--remove-orphans")
+            self._active = c0
             c0.run("up", "-d", "--wait")
-            total = p.warmup_s + p.window_s + p.settle_s + p.window_s + 10
             wl = r.workload
             k6 = c0.run(
-                "run", "--rm", "-v", f"{run_dir.resolve()}:/out",
+                "run", "--rm", "--name", k6_name, "-v", f"{run_dir.resolve()}:/out",
                 "-e", f"FAMILY={wl.family.value}", "-e", f"RPS={wl.rps}",
-                "-e", f"DURATION_S={int(total)}", "-e", f"READ_RATIO={wl.read_ratio}",
+                "-e", f"DURATION_S={int(p.warmup_s + 2 * p.window_s + p.settle_s + K6_MAX_EXTRA_S)}",
+                "-e", f"READ_RATIO={wl.read_ratio}",
                 "-e", f"KEY_SPACE={wl.key_space}", "-e", f"SEED={r.seed}",
                 "k6", "run", "--quiet", "--out", "csv=/out/k6.csv.gz", "/scripts/workload.js",
                 background=True,
@@ -156,27 +189,39 @@ class Executor:
             self._sleep(p.window_s)
             a1 = utcnow()
 
+            # Load stays on through a1; stop it now (SIGINT lets k6 flush its CSV).
+            _exec(["docker", "kill", "--signal", "SIGINT", k6_name], self.commands, self.dry_run, check=False)
             if k6 is not None:
                 _, err = k6.communicate(timeout=120)
-                if k6.returncode not in (0, 99):  # 99 = thresholds crossed, still valid data
+                if k6.returncode not in K6_OK_EXIT_CODES:
                     raise RuntimeError(f"k6 failed ({k6.returncode}): {err.decode()[-500:]}")
             if self.dry_run:
                 return None
 
             csv = run_dir / "k6.csv.gz"
+            gaps = [w for w, (t0, t1) in {"before": (b0, b1), "after": (a0, a1)}.items()
+                    if not k6_coverage_ok(csv, t0, t1, max_gap_s=p.step_s)]
             before = collect_state(self.prom, system, b0, b1, p.step_s, k6_window_metrics(csv, b0, b1))
             after = collect_state(self.prom, system, a0, a1, p.step_s, k6_window_metrics(csv, a0, a1))
-            rps = None
-            for cs in before.components:
-                if cs.component == system.entrypoint:
-                    rps = cs.series.get(M.RPS)
-            if rps:
-                arr = np.asarray(rps, dtype=float)
-                cv = float(np.nanstd(arr) / max(np.nanmean(arr), 1e-9))
-                if cv > MAX_BEFORE_RPS_CV and wl.family.value in ("steady", "read_heavy", "write_heavy"):
-                    status, notes = RunStatus.unstable, f"before-window rps cv={cv:.2f}"
+            rec_missing = _missing_entry_metrics(system, before, after)
+            if gaps or rec_missing:
+                status = RunStatus.incomplete
+                notes = "; ".join(
+                    ([f"load not covering {', '.join(gaps)} window"] if gaps else [])
+                    + ([f"missing {', '.join(rec_missing)}"] if rec_missing else [])
+                )
+            else:
+                rps = next((cs.series.get(M.RPS) for cs in before.components
+                            if cs.component == system.entrypoint), None)
+                if rps:
+                    arr = np.asarray([np.nan if v is None else v for v in rps], dtype=float)
+                    cv = float(np.nanstd(arr) / max(np.nanmean(arr), 1e-9))
+                    if cv > MAX_BEFORE_RPS_CV and wl.family.value in ("steady", "read_heavy", "write_heavy"):
+                        status, notes = RunStatus.unstable, f"before-window rps cv={cv:.2f}"
         except Exception as e:  # keep a row for bookkeeping; excluded from training
             log.exception("run %s failed", r.run_id)
+            _exec(["docker", "rm", "-f", k6_name], self.commands, self.dry_run, check=False)
+            self.teardown()  # leave no project holding ports after a failure
             if self.dry_run:
                 raise
             status, notes = RunStatus.failed, f"{type(e).__name__}: {e}"[:500]
@@ -204,6 +249,13 @@ class Executor:
         )
         write_records([rec], self.out_dir / "records" / f"{r.run_id}.parquet")
         return rec
+
+
+def _missing_entry_metrics(system, before, after) -> list[str]:
+    from cjepa.data.features import TARGETS
+
+    return [f"{side}:{m}" for side, st in (("before", before), ("after", after))
+            for m, _ in TARGETS if not st.has(system.entrypoint, m)]
 
 
 def run_duration(p: Protocol) -> timedelta:

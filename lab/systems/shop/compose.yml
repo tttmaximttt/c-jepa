@@ -11,7 +11,7 @@ x-service: &service
 services:
   api:
     <<: *service
-    ports: ["8080:8080"]
+    ports: ["${LAB_BIND_ADDR:-127.0.0.1}:8080:8080"]  # localhost only unless LAB_BIND_ADDR is set
     cpus: ${API_CPUS:?}
     mem_limit: ${API_MEM_MB:?}m
     environment:

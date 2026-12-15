@@ -5,6 +5,7 @@ from cjepa.baselines import make_model
 from cjepa.data.features import TARGETS, graph_features, tabular_features
 from cjepa.eval.transfer import ModelSpec, run_transfer
 from cjepa.models.collapse import collapse_report
+from tests.conftest import require_xgboost
 
 
 def test_features_have_fixed_length_across_systems(tiny_records):
@@ -28,7 +29,7 @@ def test_no_change_predicts_zero(tiny_records):
 def test_tabular_baselines_fit_predict(tiny_records, name):
     pytest.importorskip("sklearn")
     if name == "xgboost":
-        pytest.importorskip("xgboost")
+        require_xgboost()
     y = make_model(name, max_iter=50) if name == "mlp" else make_model(name, n_estimators=20)
     out = y.fit(tiny_records).predict(tiny_records[:5])
     assert out.shape == (5, len(TARGETS)) and np.isfinite(out).all()
@@ -41,7 +42,7 @@ def test_ablation_variants_registered(name):
 
 
 def test_transfer_protocol_runs(tiny_records):
-    pytest.importorskip("xgboost")
+    require_xgboost()
     specs = [ModelSpec("xgb/pooled", "pooled", lambda s: make_model("xgboost", seed=s, n_estimators=10)),
              ModelSpec("xgb/target", "target_only", lambda s: make_model("xgboost", seed=s, n_estimators=10))]
     rows = run_transfer(tiny_records, specs, held_out_systems=["shop"], budgets=(0, 5), seeds=(0,))

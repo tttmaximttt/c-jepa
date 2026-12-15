@@ -16,6 +16,7 @@ The test set of H is fixed across budgets so curves are comparable.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -23,11 +24,34 @@ import numpy as np
 
 from cjepa.baselines.base import Predictor
 from cjepa.data.features import targets
-from cjepa.data.splits import DEFAULT_BUDGETS, calibration_splits
+from cjepa.data.splits import DEFAULT_BUDGETS, calibration_splits, usable
 from cjepa.eval.metrics import evaluate, noise_floor
 from cjepa.schema.experiment import ExperimentRecord
 
+log = logging.getLogger(__name__)
+
 REGIMES = ("target_only", "pooled", "pretrain_adapt")
+# A rotation needs at least this many usable groups in the held-out system
+# (some for the fixed test set, the rest for the calibration pool).
+MIN_HELD_OUT_GROUPS = 2
+
+
+def check_coverage(records: Sequence[ExperimentRecord], held_out_systems: Sequence[str]) -> dict[str, str]:
+    """Rotations that cannot be evaluated, as {held_out_system: reason}. Partial sweeps
+    are normal; they skip rotations instead of aborting the whole evaluation."""
+    ok = [records[i] for i in usable(records)]
+    groups: dict[str, set[str]] = {}
+    for r in ok:
+        groups.setdefault(r.system_id, set()).add(r.group_id)
+    problems = {}
+    for held in held_out_systems:
+        n_held = len(groups.get(held, ()))
+        n_src = sum(len(g) for sid, g in groups.items() if sid != held)
+        if n_held < MIN_HELD_OUT_GROUPS:
+            problems[held] = f"{n_held} usable experiment groups in {held} (need {MIN_HELD_OUT_GROUPS})"
+        elif n_src == 0:
+            problems[held] = "no usable runs in the source systems"
+    return problems
 
 
 @dataclass(frozen=True)
@@ -49,7 +73,12 @@ def run_transfer(
     from cjepa.baselines.no_change import NoChangeBaseline
 
     rows: list[dict] = []
+    skipped = check_coverage(records, held_out_systems)
+    for held, reason in skipped.items():
+        log.warning("skipping rotation held_out=%s: %s", held, reason)
     for held in held_out_systems:
+        if held in skipped:
+            continue
         for seed in seeds:
             for split in calibration_splits(records, held, budgets, seed=seed):
                 src = [records[i] for i in split.train]

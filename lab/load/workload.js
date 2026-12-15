@@ -5,9 +5,11 @@
 //   DURATION_S     total duration (warmup + before + settle + after)
 //   READ_RATIO     fraction of requests with op=read
 //   KEY_SPACE      distinct keys (drives cache hit ratio)
-//   SEED           RNG seed for key choice
+//   SEED           run seed; with the iteration index it fixes every request's op and key
 import http from "k6/http";
 import { check } from "k6";
+import exec from "k6/execution";
+import { draws } from "./rng.js";
 
 const TARGET = __ENV.TARGET || "http://api:8080";
 const FAMILY = __ENV.FAMILY || "steady";
@@ -15,16 +17,7 @@ const RPS = Number(__ENV.RPS || 100);
 const DURATION_S = Number(__ENV.DURATION_S || 300);
 const READ_RATIO = Number(__ENV.READ_RATIO || 0.8);
 const KEY_SPACE = Number(__ENV.KEY_SPACE || 10000);
-let seed = Number(__ENV.SEED || 1);
-
-// Small deterministic PRNG (mulberry32) per VU.
-function rand() {
-  seed |= 0;
-  seed = (seed + 0x6d2b79f5) | 0;
-  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-}
+const SEED = Number(__ENV.SEED || 1);
 
 function scenario() {
   const base = {
@@ -63,8 +56,10 @@ export const options = {
 };
 
 export default function () {
-  const op = rand() < READ_RATIO ? "read" : "write";
-  const key = Math.floor(rand() * KEY_SPACE);
+  // Unique across all VUs in the run, so VUs never replay the same sequence.
+  const [uOp, uKey] = draws(SEED, exec.scenario.iterationInTest);
+  const op = uOp < READ_RATIO ? "read" : "write";
+  const key = Math.floor(uKey * KEY_SPACE);
   const res = http.get(`${TARGET}/work?op=${op}&key=${key}`, { tags: { op } });
   check(res, { ok: (r) => r.status === 200 });
 }

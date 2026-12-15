@@ -2,9 +2,22 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+
+
+def _missing_to_none(v):
+    """NaN/inf mean "no observation". Store them as None so JSON round-trips exactly."""
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    return v
+
+
+# A metric value: a finite float, or None when the metric was not observed.
+Value = Annotated[float | None, BeforeValidator(_missing_to_none)]
 
 # Canonical metric names. Components report the subset that applies to them.
 RPS = "rps"
@@ -29,9 +42,10 @@ class ComponentState(BaseModel):
 
     component: str
     # Window aggregate (mean over the window for rates/gauges, quantile over window for latency).
-    summary: dict[str, float] = Field(default_factory=dict)
+    # None = not observed (empty query, scrape gap); never confuse it with a measured 0.
+    summary: dict[str, Value] = Field(default_factory=dict)
     # Time series sampled every ``SystemState.step_s`` seconds. Same keys as summary (subset ok).
-    series: dict[str, list[float]] = Field(default_factory=dict)
+    series: dict[str, list[Value]] = Field(default_factory=dict)
 
 
 class EdgeState(BaseModel):
@@ -39,7 +53,7 @@ class EdgeState(BaseModel):
 
     src: str
     dst: str
-    summary: dict[str, float] = Field(default_factory=dict)  # client-side view: rps, p95, errors
+    summary: dict[str, Value] = Field(default_factory=dict)  # client-side view: rps, p95, errors
 
 
 class SystemState(BaseModel):
@@ -51,10 +65,15 @@ class SystemState(BaseModel):
     components: list[ComponentState]
     edges: list[EdgeState] = Field(default_factory=list)
     # Load generator's view of the entrypoint (k6): rps, latency quantiles, error rate.
-    client: dict[str, float] = Field(default_factory=dict)
+    client: dict[str, Value] = Field(default_factory=dict)
 
     def get(self, component: str, metric: str, default: float = float("nan")) -> float:
+        """Window summary of one metric; ``default`` (NaN) when it was not observed."""
         for c in self.components:
             if c.component == component:
-                return c.summary.get(metric, default)
+                v = c.summary.get(metric)
+                return default if v is None else v
         return default
+
+    def has(self, component: str, metric: str) -> bool:
+        return math.isfinite(self.get(component, metric))

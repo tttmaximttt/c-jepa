@@ -62,7 +62,7 @@ def _transfer(a) -> None:
     import pandas as pd
 
     from cjepa.baselines import make_model
-    from cjepa.eval.transfer import ModelSpec, run_transfer
+    from cjepa.eval.transfer import ModelSpec, check_coverage, run_transfer
     from cjepa.schema.parquet import read_records
 
     recs = read_records(a.data)
@@ -70,7 +70,12 @@ def _transfer(a) -> None:
     for m in a.models:
         name, regime = m.split(":")
         specs.append(ModelSpec(f"{name}/{regime}", regime, lambda s, n=name: make_model(n, seed=s)))
+    for held, reason in check_coverage(recs, ["shop", "events", "catalog"]).items():
+        print(f"SKIPPED rotation held_out={held}: {reason}")
     rows = run_transfer(recs, specs, budgets=a.budgets, seeds=range(a.seeds))
+    if not rows:
+        print("no rotation could be evaluated")
+        return
     df = pd.DataFrame(rows)
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)

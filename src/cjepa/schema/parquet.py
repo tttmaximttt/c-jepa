@@ -8,6 +8,7 @@ exactly through pydantic; the flat columns are denormalized copies for fast quer
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -147,9 +148,18 @@ def to_table(records: Iterable[ExperimentRecord]) -> pa.Table:
 
 
 def write_records(records: Iterable[ExperimentRecord], path: str | Path) -> None:
+    """Atomic write: a temporary sibling (``*.parquet.tmp``, outside the ``*.parquet``
+    glob) is closed and then renamed over ``path``, so a crash never leaves a truncated
+    file that a resumed sweep would mistake for a finished run."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(to_table(records), path)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        pq.write_table(to_table(records), tmp)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def read_records(path: str | Path) -> list[ExperimentRecord]:
