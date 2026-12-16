@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -148,14 +149,18 @@ def to_table(records: Iterable[ExperimentRecord]) -> pa.Table:
 
 
 def write_records(records: Iterable[ExperimentRecord], path: str | Path) -> None:
-    """Atomic write: a temporary sibling (``*.parquet.tmp``, outside the ``*.parquet``
-    glob) is closed and then renamed over ``path``, so a crash never leaves a truncated
-    file that a resumed sweep would mistake for a finished run."""
+    """Atomic write. Each call writes its own uniquely named hidden temporary sibling
+    (``.<name>.<random>.tmp``, outside the ``*.parquet`` glob), closes it and renames it
+    over ``path``. A crash never leaves a truncated file a resumed sweep would mistake
+    for a finished run, and concurrent writers to the same path never see or delete each
+    other's temporary file: the last rename wins with a complete file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    os.close(fd)
+    tmp = Path(tmp_name)
     try:
-        pq.write_table(to_table(records), tmp)
+        pq.write_table(to_table(records), tmp)  # opens, writes and closes tmp
         os.replace(tmp, path)
     finally:
         if tmp.exists():

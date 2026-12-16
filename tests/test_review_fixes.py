@@ -188,7 +188,7 @@ def test_interrupted_write_leaves_no_parquet_and_resume_reruns(tiny_spec, tiny_r
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
-def test_k6_rng_node_tests():
+def test_k6_js_node_tests():
     load = Path(__file__).parents[1] / "lab" / "load"
-    res = subprocess.run(["node", "--test", "rng.test.mjs"], cwd=load, capture_output=True, text=True, check=False)
+    res = subprocess.run(["node", "--test", "rng.test.mjs", "scenario.test.mjs"], cwd=load, capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stdout + res.stderr

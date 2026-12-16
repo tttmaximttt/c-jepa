@@ -50,6 +50,13 @@ MAX_BEFORE_RPS_CV = 0.15
 # so slow recreations can never end the load early.
 K6_MAX_EXTRA_S = 1800
 K6_OK_EXIT_CODES = (0, 99, 105)  # ok, thresholds crossed, stopped by signal
+TEARDOWN_ATTEMPTS = 3
+TEARDOWN_RETRY_S = 5.0
+
+
+class TeardownError(RuntimeError):
+    """A compose project could not be stopped. The sweep stops: starting another
+    project would fail on the ports and record failed rows that a resume would skip."""
 
 
 @dataclass
@@ -106,13 +113,40 @@ class Executor:
         return Compose(system_id, env_file, self.dry_run, self.commands)
 
     def done_run_ids(self) -> set[str]:
-        return {p.stem for p in (self.out_dir / "records").glob("*.parquet")}
+        """Runs with a record that a resume should skip. ``failed`` rows (runner or
+        infrastructure errors) are retried: their file is overwritten."""
+        import pyarrow.parquet as pq
+
+        done = set()
+        for f in (self.out_dir / "records").glob("*.parquet"):
+            statuses = pq.read_table(f, columns=["status"]).column("status").to_pylist()
+            if RunStatus.failed.value not in statuses:
+                done.add(f.stem)
+        return done
 
     def teardown(self) -> None:
-        """Stop the active project (all its containers and volumes). Safe to call twice."""
-        if self._active is not None:
-            self._active.run("down", "-v", "--remove-orphans", check=False)
+        """Stop the active project (all its containers and volumes). Safe to call twice.
+        The project is forgotten only once ``down`` succeeded; otherwise TeardownError."""
+        if self._active is None:
+            return
+        last: Exception | None = None
+        for attempt in range(TEARDOWN_ATTEMPTS):
+            try:
+                self._active.run("down", "-v", "--remove-orphans", check=True)
+            except (subprocess.CalledProcessError, OSError) as e:
+                last = e
+                log.warning("teardown of cjepa-%s failed (attempt %d): %s",
+                            self._active.system_id, attempt + 1, e)
+                self._sleep(TEARDOWN_RETRY_S)
+                continue
             self._active = None
+            return
+        sid = self._active.system_id
+        raise TeardownError(
+            f"could not stop compose project cjepa-{sid} after {TEARDOWN_ATTEMPTS} attempts ({last}). "
+            f"Ports 8080/9090 may still be in use. Stop it by hand "
+            f"(docker compose -p cjepa-{sid} down -v) and resume the sweep."
+        )
 
     def run_all(self, runs: list[PlannedRun]) -> None:
         done = self.done_run_ids()
@@ -127,8 +161,13 @@ class Executor:
                     self._compose(r.system_id, env_file).run("build")
                     built.add(r.system_id)
                 self.run_one(r)
-        finally:
-            self.teardown()
+        except BaseException:
+            try:
+                self.teardown()
+            except TeardownError:
+                log.exception("teardown after an aborted sweep also failed")
+            raise
+        self.teardown()
 
     def _run_dir(self, r: PlannedRun) -> Path:
         d = self.out_dir / "runs" / r.run_id
@@ -155,19 +194,24 @@ class Executor:
         notes = ""
         before = after = None
         k6 = None
+        teardown_error: TeardownError | None = None
+        # Another system's project still holds the host ports: stop it first. If that
+        # fails, TeardownError stops the sweep before anything else is started.
+        if self._active is not None and self._active.system_id != r.system_id:
+            self.teardown()
         try:
-            # Another system's project still holds the host ports: stop it first.
-            if self._active is not None and self._active.system_id != r.system_id:
-                self.teardown()
             if p.reset:
                 c0.run("down", "-v", "--remove-orphans")
             self._active = c0
             c0.run("up", "-d", "--wait")
             wl = r.workload
+            # Ramp/spike stages follow the nominal profile; the margin is only a final hold.
+            profile_s = int(p.warmup_s + 2 * p.window_s + p.settle_s)
             k6 = c0.run(
                 "run", "--rm", "--name", k6_name, "-v", f"{run_dir.resolve()}:/out",
                 "-e", f"FAMILY={wl.family.value}", "-e", f"RPS={wl.rps}",
-                "-e", f"DURATION_S={int(p.warmup_s + 2 * p.window_s + p.settle_s + K6_MAX_EXTRA_S)}",
+                "-e", f"PROFILE_S={profile_s}",
+                "-e", f"DURATION_S={profile_s + K6_MAX_EXTRA_S}",
                 "-e", f"READ_RATIO={wl.read_ratio}",
                 "-e", f"KEY_SPACE={wl.key_space}", "-e", f"SEED={r.seed}",
                 "k6", "run", "--quiet", "--out", "csv=/out/k6.csv.gz", "/scripts/workload.js",
@@ -221,7 +265,10 @@ class Executor:
         except Exception as e:  # keep a row for bookkeeping; excluded from training
             log.exception("run %s failed", r.run_id)
             _exec(["docker", "rm", "-f", k6_name], self.commands, self.dry_run, check=False)
-            self.teardown()  # leave no project holding ports after a failure
+            try:
+                self.teardown()  # leave no project holding ports after a failure
+            except TeardownError as te:
+                teardown_error = te
             if self.dry_run:
                 raise
             status, notes = RunStatus.failed, f"{type(e).__name__}: {e}"[:500]
@@ -248,6 +295,8 @@ class Executor:
             notes=notes,
         )
         write_records([rec], self.out_dir / "records" / f"{r.run_id}.parquet")
+        if teardown_error is not None:
+            raise teardown_error
         return rec
 
 

@@ -11,6 +11,8 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e ".[lab,ml,dev]"
 pytest                      # also runs the k6 RNG tests if node is installed
 (cd lab/service && go test ./...)
+# worker idempotency against a real Postgres (any scratch database works):
+(cd lab/service && CJEPA_TEST_PG_DSN=postgres://postgres@localhost:5432/postgres go test ./...)
 ```
 
 On macOS, XGBoost needs the OpenMP runtime (`brew install libomp`); without it the
@@ -45,7 +47,9 @@ cjepa sweep run sweeps/poc-v1.yaml --out runs/poc-v1               # resumable
 
 The runner keeps only one system up at a time: when the next run belongs to another
 system it tears the previous project down first, and it tears down on exit and after a
-failed run. Each run's Parquet file is written atomically, so a resumed sweep never
+failed run. If `docker compose down` keeps failing (3 attempts), the sweep stops with
+instructions instead of starting another project on busy ports. On resume, runs recorded
+as `failed` are retried; `ok`, `unstable` and `incomplete` runs are kept. Each run's Parquet file is written atomically, so a resumed sweep never
 skips a run whose file was cut off by a crash.
 
 Phase 1 gate: a pilot of about 200 runs where control runs show a stable noise floor.
@@ -57,7 +61,10 @@ by env vars: CPU work per request, concurrency limit, downstream URLs, Postgres 
 and rows scanned, Redis read-through cache and TTL, Kafka producer batching, worker
 concurrency, and latency/error injection. Kafka workers retry a failed message with
 backoff and commit only the contiguous prefix of finished offsets per partition, so a
-failed database write is never skipped. It exports Prometheus metrics on `/metrics`.
+failed database write is never skipped. At most `WORKER_MAX_OUTSTANDING` (1000) fetched
+messages wait behind an unfinished one before fetching pauses, and failed commits are
+retried with backoff. Each event carries a producer-assigned id stored in the unique
+`orders.event_id`, so retries and redeliveries never write twice. It exports Prometheus metrics on `/metrics`.
 
 ## Adding a knob
 
