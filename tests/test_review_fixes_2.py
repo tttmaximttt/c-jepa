@@ -182,3 +182,17 @@ def test_resume_retries_failed_rows(tiny_spec, tiny_records, tmp_path):
     write_records([ok], out / f"{ok.run_id}.parquet")
     write_records([bad], out / f"{bad.run_id}.parquet")
     assert Executor(tiny_spec, tmp_path).done_run_ids() == {ok.run_id}
+
+
+def test_container_cli_and_overrides_from_env(tiny_spec, tmp_path, monkeypatch):
+    monkeypatch.setenv("CJEPA_CONTAINER_CLI", "podman")
+    monkeypatch.setenv("CJEPA_COMPOSE_OVERRIDES", "common/podman.override.yml")
+    r = next(x for x in plan_sweep(tiny_spec) if x.system_id == "shop" and not x.is_control)
+    ex = Executor(tiny_spec, tmp_path, dry_run=True)
+    ex.run_one(r)
+    up = next(c for c in ex.commands if " up -d --wait" in c)
+    assert up.startswith("podman compose -f ") and "common/podman.override.yml" in up
+    assert any(c.startswith("podman kill --signal SIGINT") for c in ex.commands)
+    from cjepa.lab.systems import LAB_DIR
+
+    assert (LAB_DIR / "common" / "podman.override.yml").exists()

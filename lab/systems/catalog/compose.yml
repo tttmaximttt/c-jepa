@@ -28,7 +28,7 @@ services:
 
   api:
     <<: *service
-    ports: ["${LAB_BIND_ADDR:-127.0.0.1}:8080:8080"]  # localhost only unless LAB_BIND_ADDR is set
+    ports: ["${LAB_BIND_ADDR:-127.0.0.1}:${LAB_API_PORT:-8080}:8080"]  # localhost only unless LAB_BIND_ADDR is set; LAB_API_PORT moves the host port
     depends_on:
       redis: {condition: service_healthy}
     cpus: ${API_CPUS:?}

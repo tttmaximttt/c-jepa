@@ -44,7 +44,10 @@ def _run(a) -> None:
         runs = [r for r in runs if r.system_id == a.system]
     if a.limit:
         runs = runs[: a.limit]
-    ex = Executor(spec, Path(a.out), prom_url=a.prometheus, dry_run=a.dry_run)
+    import os
+
+    prom = a.prometheus or f"http://localhost:{os.environ.get('LAB_PROMETHEUS_PORT', '9090')}"
+    ex = Executor(spec, Path(a.out), prom_url=prom, dry_run=a.dry_run)
     ex.run_all(runs)
 
 
@@ -104,7 +107,8 @@ def main(argv: list[str] | None = None) -> None:
     rn.add_argument("--out", required=True)
     rn.add_argument("--system", help="only runs for this system")
     rn.add_argument("--limit", type=int)
-    rn.add_argument("--prometheus", default="http://localhost:9090")
+    rn.add_argument("--prometheus", default=None,
+                    help="Prometheus URL (default: http://localhost:$LAB_PROMETHEUS_PORT, port 9090)")
     rn.add_argument("--dry-run", action="store_true", help="print docker commands, do not run")
     rn.set_defaults(fn=_run)
 
