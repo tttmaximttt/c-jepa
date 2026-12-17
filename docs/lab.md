@@ -20,7 +20,24 @@ XGBoost tests are skipped.
 
 Ports 8080 (API) and 9090 (Prometheus) are bound to `127.0.0.1` only: the services are
 unauthenticated and outside traffic would skew measurements. To reach them from another
-machine, opt in with `LAB_BIND_ADDR=0.0.0.0` in the environment.
+machine, opt in with `LAB_BIND_ADDR=0.0.0.0` in the environment. If a host port is taken,
+move it with `LAB_API_PORT` or `LAB_PROMETHEUS_PORT` (for example
+`export LAB_PROMETHEUS_PORT=19090`); `cjepa sweep run` reads the same variable to find
+Prometheus.
+
+## Podman (Windows)
+
+Use a rootful Podman machine (`podman machine inspect` shows `Rootful: true`; otherwise
+`podman machine stop; podman machine set --rootful; podman machine start`). Then tell
+the runner to use Podman and swap cAdvisor's mounts for Podman's:
+
+```bash
+export CJEPA_CONTAINER_CLI=podman
+export CJEPA_COMPOSE_OVERRIDES=common/podman.override.yml
+export LAB_PROMETHEUS_PORT=19090   # if 9090 is taken
+```
+
+For hand-run commands add `-f ../../common/podman.override.yml` after `-f compose.yml`.
 
 ## Bring a system up by hand
 

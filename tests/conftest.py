@@ -25,3 +25,8 @@ def require_xgboost():
         import xgboost  # noqa: F401
     except Exception as e:  # noqa: BLE001 -- XGBoostError is not an ImportError
         pytest.skip(f"xgboost unavailable: {type(e).__name__}: {str(e).splitlines()[0][:120]}")
+
+
+def posix_cmds(cmds):
+    """Commands with Windows path separators normalized, so path assertions are portable."""
+    return [c.replace("\\\\", "/").replace("\\", "/") for c in cmds]

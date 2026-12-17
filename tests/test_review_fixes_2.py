@@ -4,6 +4,7 @@ import subprocess
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pyarrow.parquet as pq
 import pytest
@@ -17,6 +18,7 @@ from cjepa.runner.sweep import plan_sweep
 from cjepa.schema import RunStatus
 from cjepa.schema import parquet as pqmod
 from cjepa.schema.parquet import read_records, write_records
+from tests.conftest import posix_cmds
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 T1 = T0 + timedelta(seconds=60)
@@ -100,7 +102,7 @@ def test_failed_down_during_switch_stops_the_sweep(tiny_spec, tmp_path, monkeypa
     calls = []
 
     def fake_exec(cmd, commands, dry_run, background=False, check=True):
-        c = " ".join(cmd)
+        c = posix_cmds([" ".join(str(x) for x in cmd)])[0]
         calls.append(c)
         commands.append(c)
         if "systems/shop/compose.yml" in c and " down " in c and check and any(
@@ -182,3 +184,60 @@ def test_resume_retries_failed_rows(tiny_spec, tiny_records, tmp_path):
     write_records([ok], out / f"{ok.run_id}.parquet")
     write_records([bad], out / f"{bad.run_id}.parquet")
     assert Executor(tiny_spec, tmp_path).done_run_ids() == {ok.run_id}
+
+
+def test_container_cli_and_overrides_from_env(tiny_spec, tmp_path, monkeypatch):
+    monkeypatch.setenv("CJEPA_CONTAINER_CLI", "podman")
+    monkeypatch.setenv("CJEPA_COMPOSE_OVERRIDES", "common/podman.override.yml")
+    r = next(x for x in plan_sweep(tiny_spec) if x.system_id == "shop" and not x.is_control)
+    ex = Executor(tiny_spec, tmp_path, dry_run=True)
+    ex.run_one(r)
+    import shlex
+
+    from cjepa.lab.systems import LAB_DIR
+
+    up = shlex.split(next(c for c in ex.commands if " up -d --wait" in c))
+    override = str(LAB_DIR / "common" / "podman.override.yml")
+    assert up[:2] == ["podman", "compose"]
+    i = up.index(override)  # the exact path podman receives, on any platform
+    assert up[i - 1] == "-f" and (LAB_DIR / "common" / "podman.override.yml").exists()
+    assert any(c.startswith("podman kill --signal SIGINT") for c in ex.commands)
+
+
+@pytest.mark.parametrize(("env", "explicit", "want"), [
+    (None, None, "http://127.0.0.1:9090"),
+    ("", None, "http://127.0.0.1:9090"),  # empty behaves like compose's :- fallback
+    ("19090", None, "http://127.0.0.1:19090"),
+    ("19090", "http://10.0.0.5:9999", "http://10.0.0.5:9999"),  # explicit URL wins
+])
+def test_prometheus_url_resolution(tiny_spec, tmp_path, monkeypatch, env, explicit, want):
+    if env is None:
+        monkeypatch.delenv("LAB_PROMETHEUS_PORT", raising=False)
+    else:
+        monkeypatch.setenv("LAB_PROMETHEUS_PORT", env)
+    ex = Executor(tiny_spec, tmp_path, prom_url=explicit, dry_run=True)
+    assert ex.prom_url == want and ex.prom.base_url == want
+
+
+def test_cli_passes_prometheus_through(tiny_spec, tmp_path, monkeypatch):
+    from cjepa import cli
+    from cjepa.runner import execute as ex_mod
+
+    seen = {}
+
+    class Spy(ex_mod.Executor):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            seen["url"] = self.prom_url
+
+        def run_all(self, runs):
+            pass
+
+    monkeypatch.setattr(ex_mod, "Executor", Spy)
+    monkeypatch.setenv("LAB_PROMETHEUS_PORT", "19090")
+    spec = str(Path(__file__).parent / "fixtures" / "tiny-sweep.yaml")
+    cli.main(["sweep", "run", spec, "--out", str(tmp_path), "--dry-run", "--limit", "1"])
+    assert seen["url"] == "http://127.0.0.1:19090"
+    cli.main(["sweep", "run", spec, "--out", str(tmp_path), "--dry-run", "--limit", "1",
+              "--prometheus", "http://127.0.0.1:1"])
+    assert seen["url"] == "http://127.0.0.1:1"

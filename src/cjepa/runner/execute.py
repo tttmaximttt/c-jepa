@@ -13,6 +13,7 @@ skipping run ids that already have a file.
 from __future__ import annotations
 
 import logging
+import os
 import platform
 import shlex
 import subprocess
@@ -59,6 +60,33 @@ class TeardownError(RuntimeError):
     project would fail on the ports and record failed rows that a resume would skip."""
 
 
+def default_prometheus_url() -> str:
+    """Where the lab's Prometheus is published: LAB_PROMETHEUS_PORT (empty or unset means
+    9090, like compose's ``:-`` fallback), on 127.0.0.1 (Windows resolves localhost to
+    ::1 first, which Podman's port forward accepts but never answers)."""
+    port = os.environ.get("LAB_PROMETHEUS_PORT") or "9090"
+    return f"http://127.0.0.1:{port}"
+
+
+def container_cli() -> str:
+    """Container CLI: ``docker`` (default) or ``podman``, from CJEPA_CONTAINER_CLI."""
+    return os.environ.get("CJEPA_CONTAINER_CLI", "docker")
+
+
+def extra_compose_files() -> list[str]:
+    """Override files added after the system's compose file, from CJEPA_COMPOSE_OVERRIDES
+    (comma-separated; relative paths are resolved against lab/). Example for Podman:
+    CJEPA_COMPOSE_OVERRIDES=common/podman.override.yml"""
+    from cjepa.lab.systems import LAB_DIR
+
+    raw = os.environ.get("CJEPA_COMPOSE_OVERRIDES", "")
+    out = []
+    for part in filter(None, (x.strip() for x in raw.split(","))):
+        p = Path(part)
+        out.append(str(p if p.is_absolute() else LAB_DIR / p))
+    return out
+
+
 @dataclass
 class Compose:
     system_id: str
@@ -67,7 +95,8 @@ class Compose:
     commands: list[str] = field(default_factory=list)
 
     def _base(self) -> list[str]:
-        return ["docker", "compose", "-f", str(compose_file(self.system_id)), "--env-file", str(self.env_file)]
+        files = [str(compose_file(self.system_id)), *extra_compose_files()]
+        return [container_cli(), "compose", *(a for f in files for a in ("-f", f)), "--env-file", str(self.env_file)]
 
     def run(self, *args: str, background: bool = False, check: bool = True) -> subprocess.Popen | None:
         return _exec(self._base() + list(args), self.commands, self.dry_run, background, check)
@@ -94,15 +123,16 @@ def _git_sha() -> str | None:
 
 
 class Executor:
-    def __init__(self, spec: SweepSpec, out_dir: Path, prom_url: str = "http://localhost:9090", dry_run=False):
+    def __init__(self, spec: SweepSpec, out_dir: Path, prom_url: str | None = None, dry_run=False):
         self.spec = spec
         self.protocol: Protocol = spec.protocol
         self.out_dir = Path(out_dir)
-        self.prom = PromClient(prom_url)
+        self.prom_url = prom_url or default_prometheus_url()
+        self.prom = PromClient(self.prom_url)
         self.dry_run = dry_run
         self.git_sha = _git_sha()
         self.commands: list[str] = []
-        # The compose project that currently owns the host ports (8080, 9090).
+        # The compose project that currently owns the host ports (API and Prometheus).
         self._active: Compose | None = None
 
     def _sleep(self, seconds: float) -> None:
@@ -144,7 +174,7 @@ class Executor:
         sid = self._active.system_id
         raise TeardownError(
             f"could not stop compose project cjepa-{sid} after {TEARDOWN_ATTEMPTS} attempts ({last}). "
-            f"Ports 8080/9090 may still be in use. Stop it by hand "
+            f"Its host ports (API, Prometheus) may still be in use. Stop it by hand "
             f"(docker compose -p cjepa-{sid} down -v) and resume the sweep."
         )
 
@@ -234,7 +264,7 @@ class Executor:
             a1 = utcnow()
 
             # Load stays on through a1; stop it now (SIGINT lets k6 flush its CSV).
-            _exec(["docker", "kill", "--signal", "SIGINT", k6_name], self.commands, self.dry_run, check=False)
+            _exec([container_cli(), "kill", "--signal", "SIGINT", k6_name], self.commands, self.dry_run, check=False)
             if k6 is not None:
                 _, err = k6.communicate(timeout=120)
                 if k6.returncode not in K6_OK_EXIT_CODES:
@@ -264,7 +294,7 @@ class Executor:
                         status, notes = RunStatus.unstable, f"before-window rps cv={cv:.2f}"
         except Exception as e:  # keep a row for bookkeeping; excluded from training
             log.exception("run %s failed", r.run_id)
-            _exec(["docker", "rm", "-f", k6_name], self.commands, self.dry_run, check=False)
+            _exec([container_cli(), "rm", "-f", k6_name], self.commands, self.dry_run, check=False)
             try:
                 self.teardown()  # leave no project holding ports after a failure
             except TeardownError as te:
