@@ -17,6 +17,7 @@ from cjepa.runner.execute import Executor
 from cjepa.runner.sweep import plan_sweep
 from cjepa.schema import RunStatus
 from cjepa.schema.parquet import read_records, write_records
+from tests.conftest import posix_cmds
 
 # --- High: port conflicts across systems -------------------------------------------
 
@@ -31,7 +32,7 @@ def test_switching_systems_tears_down_previous_project(tiny_spec, tmp_path):
         seq[i] = r.model_copy(update={"run_id": f"{r.run_id}_{i}"})
     ex = Executor(tiny_spec, tmp_path, dry_run=True)
     ex.run_all(seq)
-    cmds = ex.commands
+    cmds = posix_cmds(ex.commands)
 
     def idx(pred, start=0):
         return next(i for i in range(start, len(cmds)) if pred(cmds[i]))
@@ -133,7 +134,7 @@ def test_load_is_stopped_only_after_the_after_window(tiny_spec, tmp_path):
     r = next(x for x in plan_sweep(tiny_spec) if len(x.interventions) > 1 and not x.is_control)
     ex = Executor(tiny_spec, tmp_path, dry_run=True)
     ex.run_one(r)
-    cmds = ex.commands
+    cmds = posix_cmds(ex.commands)
     k6_start = next(i for i, c in enumerate(cmds) if " k6 run " in c)
     recreates = [i for i, c in enumerate(cmds) if "--force-recreate" in c]
     stop = next(i for i, c in enumerate(cmds) if c.startswith("docker kill --signal SIGINT cjepa-k6-"))

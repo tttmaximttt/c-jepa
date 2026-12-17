@@ -17,6 +17,7 @@ from cjepa.runner.sweep import plan_sweep
 from cjepa.schema import RunStatus
 from cjepa.schema import parquet as pqmod
 from cjepa.schema.parquet import read_records, write_records
+from tests.conftest import posix_cmds
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 T1 = T0 + timedelta(seconds=60)
@@ -100,7 +101,7 @@ def test_failed_down_during_switch_stops_the_sweep(tiny_spec, tmp_path, monkeypa
     calls = []
 
     def fake_exec(cmd, commands, dry_run, background=False, check=True):
-        c = " ".join(cmd)
+        c = posix_cmds([" ".join(str(x) for x in cmd)])[0]
         calls.append(c)
         commands.append(c)
         if "systems/shop/compose.yml" in c and " down " in c and check and any(
@@ -190,7 +191,7 @@ def test_container_cli_and_overrides_from_env(tiny_spec, tmp_path, monkeypatch):
     r = next(x for x in plan_sweep(tiny_spec) if x.system_id == "shop" and not x.is_control)
     ex = Executor(tiny_spec, tmp_path, dry_run=True)
     ex.run_one(r)
-    up = next(c for c in ex.commands if " up -d --wait" in c)
+    up = next(c for c in posix_cmds(ex.commands) if " up -d --wait" in c)
     assert up.startswith("podman compose -f ") and "common/podman.override.yml" in up
     assert any(c.startswith("podman kill --signal SIGINT") for c in ex.commands)
     from cjepa.lab.systems import LAB_DIR

@@ -3,6 +3,7 @@ from collections import Counter
 from cjepa.lab.systems import load_system
 from cjepa.runner.execute import Executor
 from cjepa.runner.sweep import plan_sweep
+from tests.conftest import posix_cmds
 
 
 def test_plan_follows_protocol(tiny_spec):
@@ -50,7 +51,7 @@ def test_executor_dry_run_commands(tiny_spec, tmp_path):
         ex.run_one(run)
     finally:
         execute.Compose.run = orig
-    joined = "\n".join(captured)
+    joined = "\n".join(posix_cmds(captured))
     assert "down -v" in joined and "up -d --wait" in joined
     for comp in {iv.target.component for iv in run.interventions}:
         assert f"--force-recreate --wait {comp}" in joined
