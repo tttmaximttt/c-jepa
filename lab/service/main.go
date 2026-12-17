@@ -57,6 +57,8 @@ type Config struct {
 	KafkaBatchSize    int
 	KafkaBatchTimeout time.Duration
 	WorkerConcurrency int
+	// Max fetched-but-uncommitted messages per worker process (backpressure bound).
+	WorkerMaxOutstanding int
 
 	// Fault injection
 	InjectLatency   time.Duration
@@ -96,29 +98,30 @@ func envList(key string) []string {
 
 func loadConfig() Config {
 	return Config{
-		Name:              env("SERVICE_NAME", "service"),
-		Role:              env("ROLE", "http"),
-		Port:              envInt("PORT", 8080),
-		MaxConcurrency:    envInt("HTTP_MAX_CONCURRENCY", 0),
-		CPUWorkUS:         envInt("CPU_WORK_US", 200),
-		ResponseBytes:     envInt("RESPONSE_BYTES", 256),
-		RequestTimeout:    time.Duration(envInt("REQUEST_TIMEOUT_MS", 5000)) * time.Millisecond,
-		DownstreamURLs:    envList("DOWNSTREAM_URLS"),
-		ClientMaxConns:    envInt("HTTP_CLIENT_MAX_CONNS", 64),
-		PGDSN:             env("PG_DSN", ""),
-		DBPoolSize:        envInt("DB_POOL_SIZE", 10),
-		DBRowsScan:        envInt("DB_ROWS_SCAN", 10),
-		RedisAddr:         env("REDIS_ADDR", ""),
-		CacheTTL:          time.Duration(envInt("CACHE_TTL_S", 30)) * time.Second,
-		CacheEnabled:      env("CACHE_ENABLED", "true") == "true",
-		KafkaBrokers:      envList("KAFKA_BROKERS"),
-		KafkaTopic:        env("KAFKA_TOPIC", "events"),
-		KafkaGroup:        env("KAFKA_GROUP", "workers"),
-		KafkaBatchSize:    envInt("KAFKA_BATCH_SIZE", 100),
-		KafkaBatchTimeout: time.Duration(envInt("KAFKA_LINGER_MS", 10)) * time.Millisecond,
-		WorkerConcurrency: envInt("WORKER_CONCURRENCY", 4),
-		InjectLatency:     time.Duration(envInt("INJECT_LATENCY_MS", 0)) * time.Millisecond,
-		InjectErrorRate:   envFloat("INJECT_ERROR_RATE", 0),
+		Name:                 env("SERVICE_NAME", "service"),
+		Role:                 env("ROLE", "http"),
+		Port:                 envInt("PORT", 8080),
+		MaxConcurrency:       envInt("HTTP_MAX_CONCURRENCY", 0),
+		CPUWorkUS:            envInt("CPU_WORK_US", 200),
+		ResponseBytes:        envInt("RESPONSE_BYTES", 256),
+		RequestTimeout:       time.Duration(envInt("REQUEST_TIMEOUT_MS", 5000)) * time.Millisecond,
+		DownstreamURLs:       envList("DOWNSTREAM_URLS"),
+		ClientMaxConns:       envInt("HTTP_CLIENT_MAX_CONNS", 64),
+		PGDSN:                env("PG_DSN", ""),
+		DBPoolSize:           envInt("DB_POOL_SIZE", 10),
+		DBRowsScan:           envInt("DB_ROWS_SCAN", 10),
+		RedisAddr:            env("REDIS_ADDR", ""),
+		CacheTTL:             time.Duration(envInt("CACHE_TTL_S", 30)) * time.Second,
+		CacheEnabled:         env("CACHE_ENABLED", "true") == "true",
+		KafkaBrokers:         envList("KAFKA_BROKERS"),
+		KafkaTopic:           env("KAFKA_TOPIC", "events"),
+		KafkaGroup:           env("KAFKA_GROUP", "workers"),
+		KafkaBatchSize:       envInt("KAFKA_BATCH_SIZE", 100),
+		KafkaBatchTimeout:    time.Duration(envInt("KAFKA_LINGER_MS", 10)) * time.Millisecond,
+		WorkerConcurrency:    envInt("WORKER_CONCURRENCY", 4),
+		WorkerMaxOutstanding: envInt("WORKER_MAX_OUTSTANDING", 1000),
+		InjectLatency:        time.Duration(envInt("INJECT_LATENCY_MS", 0)) * time.Millisecond,
+		InjectErrorRate:      envFloat("INJECT_ERROR_RATE", 0),
 	}
 }
 
@@ -157,6 +160,14 @@ func (a *App) handleWork(w http.ResponseWriter, r *http.Request) {
 		key = strconv.Itoa(rand.IntN(10000))
 	}
 	code := http.StatusOK
+	// Reject keys that cannot be stored (orders.item_id is INTEGER) before anything is
+	// cached, published or written: a bad key in Kafka would be a permanent failure.
+	if _, err := parseKey(key); err != nil {
+		code = http.StatusBadRequest
+		requestsTotal.WithLabelValues(op, strconv.Itoa(code)).Inc()
+		http.Error(w, err.Error(), code)
+		return
+	}
 	defer func() {
 		requestsTotal.WithLabelValues(op, strconv.Itoa(code)).Inc()
 		requestDuration.WithLabelValues(op).Observe(time.Since(start).Seconds())
@@ -183,7 +194,7 @@ func (a *App) handleWork(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), a.cfg.RequestTimeout)
 	defer cancel()
 
-	if err := a.process(ctx, op, key); err != nil {
+	if err := a.process(ctx, op, key, ""); err != nil {
 		code = http.StatusInternalServerError
 		if errors.Is(err, context.DeadlineExceeded) {
 			code = http.StatusGatewayTimeout
@@ -197,7 +208,12 @@ func (a *App) handleWork(w http.ResponseWriter, r *http.Request) {
 
 var errInjected = errors.New("injected error")
 
-func (a *App) process(ctx context.Context, op, key string) error {
+// process handles one request or consumed message. eventID is the producer-assigned
+// identity of a Kafka event ("" for HTTP requests); it makes worker writes idempotent.
+func (a *App) process(ctx context.Context, op, key, eventID string) error {
+	if _, err := parseKey(key); err != nil {
+		return err // permanent: retrying cannot fix the input
+	}
 	if a.cfg.InjectLatency > 0 {
 		time.Sleep(a.cfg.InjectLatency)
 	}
@@ -220,7 +236,11 @@ func (a *App) process(ctx context.Context, op, key string) error {
 	}
 
 	if a.writer != nil && op == "write" {
-		msg := kafka.Message{Key: []byte(key), Value: []byte(strconv.FormatInt(time.Now().UnixNano(), 10))}
+		msg := kafka.Message{
+			Key:     []byte(key),
+			Value:   []byte(strconv.FormatInt(time.Now().UnixNano(), 10)),
+			Headers: []kafka.Header{{Key: eventIDHeader, Value: []byte(newEventID())}},
+		}
 		if err := a.writer.WriteMessages(ctx, msg); err != nil {
 			return fmt.Errorf("kafka: %w", err)
 		}
@@ -233,7 +253,7 @@ func (a *App) process(ctx context.Context, op, key string) error {
 	}
 
 	if a.db != nil {
-		if err := a.dbOp(ctx, op, key); err != nil {
+		if err := a.dbOp(ctx, op, key, eventID); err != nil {
 			return err
 		}
 	}
@@ -266,12 +286,14 @@ func (a *App) callDownstream(ctx context.Context, base, op, key string) error {
 	return nil
 }
 
-func (a *App) dbOp(ctx context.Context, op, key string) error {
-	id, _ := strconv.Atoi(key)
+func (a *App) dbOp(ctx context.Context, op, key, eventID string) error {
+	id, err := parseKey(key)
+	if err != nil {
+		return err
+	}
 	start := time.Now()
-	var err error
 	if op == "write" {
-		_, err = a.db.Exec(ctx, `INSERT INTO orders (item_id, payload) VALUES ($1, $2)`, id, "x")
+		_, err = a.db.Exec(ctx, insertOrderSQL, id, "x", nullIfEmpty(eventID))
 	} else {
 		rows, qerr := a.db.Query(ctx, `SELECT id, payload FROM items WHERE id >= $1 ORDER BY id LIMIT $2`, id, a.cfg.DBRowsScan)
 		if err = qerr; err == nil {
@@ -312,24 +334,23 @@ func (a *App) runWorker(ctx context.Context) {
 		}
 	}()
 
+	// Bounded: if one offset keeps failing, fetching pauses once maxOutstanding
+	// messages are waiting behind it, instead of buffering without limit.
+	tracker := newOffsetTracker(a.cfg.WorkerMaxOutstanding)
+	commits := make(chan kafka.Message, a.cfg.WorkerMaxOutstanding)
+	c := newCommitter(reader.CommitMessages, 50*time.Millisecond, 5*time.Second)
+	go c.run(ctx, commits)
+
 	msgs := make(chan kafka.Message, a.cfg.WorkerConcurrency)
 	for i := 0; i < a.cfg.WorkerConcurrency; i++ {
 		go func() {
 			for m := range msgs {
-				start := time.Now()
-				inflight.Inc()
-				err := a.process(ctx, "write", string(m.Key))
-				inflight.Dec()
-				status := "ok"
-				if err != nil {
-					status = "error"
+				if !a.processWithRetry(ctx, m) {
+					continue // shutting down: leave it uncommitted so it is redelivered
 				}
-				messagesProcessed.WithLabelValues(status).Inc()
-				requestDuration.WithLabelValues("consume").Observe(time.Since(start).Seconds())
-				if ns, perr := strconv.ParseInt(string(m.Value), 10, 64); perr == nil {
-					messageE2E.Observe(time.Since(time.Unix(0, ns)).Seconds())
+				if last, ok := tracker.Complete(m); ok {
+					commits <- last
 				}
-				_ = reader.CommitMessages(ctx, m)
 			}
 		}()
 	}
@@ -344,7 +365,68 @@ func (a *App) runWorker(ctx context.Context) {
 			time.Sleep(time.Second)
 			continue
 		}
+		if err := tracker.Add(ctx, m); err != nil { // blocks while the window is full
+			close(msgs)
+			return
+		}
 		msgs <- m
+	}
+}
+
+// processWithRetry retries a failed message (e.g. Postgres restarting) with capped
+// exponential backoff until it succeeds. It returns false only on shutdown, in which
+// case the message must not be committed.
+// processWithRetry retries transient failures (e.g. Postgres restarting) with capped
+// exponential backoff until success. A permanent failure (invalid input, constraint or
+// data errors) is quarantined to the dead_letters table instead, so it cannot block its
+// partition forever. It returns true when the message may be committed and false only
+// on shutdown, in which case the message stays uncommitted and is redelivered.
+func (a *App) processWithRetry(ctx context.Context, m kafka.Message) bool {
+	start := time.Now()
+	backoff := 50 * time.Millisecond
+	wait := func() bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(backoff):
+		}
+		if backoff < 2*time.Second {
+			backoff *= 2
+		}
+		return true
+	}
+	for {
+		inflight.Inc()
+		err := a.process(ctx, "write", string(m.Key), eventIDOf(m))
+		inflight.Dec()
+		if err == nil {
+			messagesProcessed.WithLabelValues("ok").Inc()
+			requestDuration.WithLabelValues("consume").Observe(time.Since(start).Seconds())
+			if ns, perr := strconv.ParseInt(string(m.Value), 10, 64); perr == nil {
+				messageE2E.Observe(time.Since(time.Unix(0, ns)).Seconds())
+			}
+			return true
+		}
+		messagesProcessed.WithLabelValues("error").Inc()
+		if isPermanent(err) {
+			// Durable before advancing: keep retrying the quarantine write itself.
+			for {
+				qerr := a.quarantine(ctx, m, err)
+				if qerr == nil {
+					messagesQuarantined.Inc()
+					log.Printf("quarantined partition=%d offset=%d key=%q: %v", m.Partition, m.Offset, m.Key, err)
+					return true
+				}
+				log.Printf("quarantine partition=%d offset=%d: %v (will retry)", m.Partition, m.Offset, qerr)
+				if !wait() {
+					return false
+				}
+			}
+		}
+		messageRetries.Inc()
+		if !wait() {
+			return false
+		}
 	}
 }
 

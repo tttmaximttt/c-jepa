@@ -14,12 +14,25 @@ reset (compose down -v; up --wait)
   -> apply intervention    recreate only the touched components
   -> settle_s              (60 s)
   -> AFTER window          (120 s)
+  -> stop k6 (load stays on through the end of the after window, however long recreation took)
   -> collect Prometheus (per component, per edge) + k6 CSV (client view) -> Parquet row
 ```
 
 About 7 to 8 minutes per run including reset, so roughly 180 runs per day on one machine.
 A run whose before-window entrypoint RPS has a coefficient of variation above 0.15 is
 marked `unstable` and excluded from training (kept in the data for bookkeeping).
+
+Ratios such as error rate and cache hit ratio are computed from separate numerator and
+denominator series: a missing numerator (no error has happened yet, so the counter for
+that label does not exist) counts as 0 when traffic was observed, and the ratio is
+missing only when the traffic itself was not observed. Ramp and spike stages are laid
+out over the nominal run length; the k6 safety margin is only a final hold.
+
+A run is marked `incomplete` when k6 traffic has a gap longer than one step in either
+window, or when a target metric is missing at the entrypoint in either window. Missing
+metrics are stored as null, never as 0, and records without every target observation
+are dropped before any split (`splits.usable`), so lost telemetry cannot turn into a
+"latency improved" label.
 
 ## Controls, repeats and ordering
 

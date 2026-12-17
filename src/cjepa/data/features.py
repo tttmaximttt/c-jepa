@@ -71,12 +71,31 @@ def _log_ratio(before, after) -> float:
     return math.log1p(max(a, 0)) - math.log1p(max(b, 0))
 
 
+class MissingObservation(ValueError):
+    """A label needs a metric that was not observed. Never impute it: a missing
+    after-window scrape would otherwise look like a latency improvement."""
+
+
+def missing_required(rec: ExperimentRecord) -> list[str]:
+    """Target metrics absent at the entrypoint, as 'before:<metric>' / 'after:<metric>'."""
+    out = []
+    for side, state in (("before", rec.before), ("after", rec.after)):
+        for m, _ in TARGETS:
+            if state is None or not state.has(rec.system.entrypoint, m):
+                out.append(f"{side}:{m}")
+    return out
+
+
 def _entry_value(state, rec: ExperimentRecord, metric: str) -> float:
     v = state.get(rec.system.entrypoint, metric)
-    return 0.0 if math.isnan(v) else v
+    if math.isnan(v):
+        raise MissingObservation(f"{rec.run_id}: {metric} not observed at {rec.system.entrypoint}")
+    return v
 
 
 def targets(rec: ExperimentRecord) -> np.ndarray:
+    """Effect labels. Raises MissingObservation instead of imputing missing telemetry;
+    ``splits.usable`` already drops such records."""
     out = []
     for m, tr in TARGETS:
         b, a = _entry_value(rec.before, rec, m), _entry_value(rec.after, rec, m)
@@ -109,7 +128,8 @@ def tabular_features(rec: ExperimentRecord) -> np.ndarray:
         for m in NODE_METRICS:
             vals = [rec.before.get(n, m) for n in names]
             vals = [v for v in vals if not math.isnan(v)]
-            f.append(math.log1p(max(np.mean(vals), 0)) if vals else 0.0)
+            # value + observed mask, so "absent" is distinguishable from a measured 0
+            f += [math.log1p(max(np.mean(vals), 0)), 1.0] if vals else [0.0, 0.0]
     for m, _ in TARGETS:
         f.append(math.log1p(max(_entry_value(rec.before, rec, m), 0)))
 

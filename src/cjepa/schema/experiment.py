@@ -51,6 +51,7 @@ class RunStatus(str, Enum):
     ok = "ok"
     failed = "failed"  # runner error; row kept for bookkeeping, excluded from training
     unstable = "unstable"  # before-window never reached steady state
+    incomplete = "incomplete"  # required telemetry or load coverage missing in a window
 
 
 class ExperimentRecord(BaseModel):

@@ -21,6 +21,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from cjepa.data.features import missing_required
 from cjepa.schema.experiment import ExperimentRecord, RunStatus
 
 DEFAULT_BUDGETS = (0, 5, 10, 25, 50, 100, 250)
@@ -36,7 +37,12 @@ class Split:
 
 
 def usable(records: Sequence[ExperimentRecord]) -> list[int]:
-    return [i for i, r in enumerate(records) if r.status == RunStatus.ok and r.before and r.after]
+    """Runs that can be labeled: status ok, both windows present, and every target
+    metric observed at the entrypoint in both windows. Applied before any split."""
+    return [
+        i for i, r in enumerate(records)
+        if r.status == RunStatus.ok and r.before and r.after and not missing_required(r)
+    ]
 
 
 def _groups(records: Sequence[ExperimentRecord], idx: Sequence[int]) -> dict[str, list[int]]:
@@ -87,6 +93,8 @@ def calibration_splits(
     skipped. Controls in the held-out system count as calibration runs too."""
     base = leave_one_system_out(records, held_out)
     groups = _groups(records, base.test)
+    if not groups or not base.train:
+        return []  # nothing to test on, or nothing to pretrain on
     keys = sorted(groups)
     rng = random.Random(seed)
     rng.shuffle(keys)

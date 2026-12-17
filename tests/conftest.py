@@ -16,3 +16,12 @@ def tiny_spec() -> SweepSpec:
 @pytest.fixture(scope="session")
 def tiny_records(tiny_spec):
     return synthetic_dataset(tiny_spec)
+
+
+def require_xgboost():
+    """Skip when xgboost cannot load, not only when it is missing: on macOS it imports
+    but fails without the OpenMP runtime (``brew install libomp``)."""
+    try:
+        import xgboost  # noqa: F401
+    except Exception as e:  # noqa: BLE001 -- XGBoostError is not an ImportError
+        pytest.skip(f"xgboost unavailable: {type(e).__name__}: {str(e).splitlines()[0][:120]}")

@@ -13,7 +13,7 @@ from cjepa.lab.systems import (
 )
 from cjepa.schema import ConfigurationChange, NoChange, Operation, ResourceChange, Target
 
-VAR = re.compile(r"\$\{([A-Z0-9_]+)(?::[?-][^}]*)?\}")
+VAR = re.compile(r"\$\{([A-Z0-9_]+):\?[^}]*\}")  # required vars only; ${X:-default} are optional
 
 
 @pytest.mark.parametrize("sid", SYSTEM_IDS)
