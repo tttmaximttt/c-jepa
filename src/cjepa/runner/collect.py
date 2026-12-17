@@ -94,7 +94,9 @@ def edge_queries(system: SystemSpec, src: str, dst: str) -> dict[str, str]:
 
 
 class PromClient:
-    def __init__(self, base_url: str = "http://localhost:9090"):
+    # 127.0.0.1, not localhost: on Windows localhost resolves to ::1 first, and Podman's
+    # port forward accepts IPv6 connections there but never answers, so every query hangs.
+    def __init__(self, base_url: str = "http://127.0.0.1:9090"):
         self.base_url = base_url.rstrip("/")
 
     def range(self, query: str, start: datetime, end: datetime, step_s: float) -> list[float]:
@@ -105,7 +107,7 @@ class PromClient:
         r = requests.get(
             f"{self.base_url}/api/v1/query_range",
             params={"query": query, "start": start.timestamp(), "end": end.timestamp(), "step": step_s},
-            timeout=30,
+            timeout=(5, 30),  # fail fast on a dead connect
         )
         r.raise_for_status()
         result = r.json()["data"]["result"]

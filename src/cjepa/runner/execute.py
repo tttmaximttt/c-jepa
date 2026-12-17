@@ -115,7 +115,7 @@ def _git_sha() -> str | None:
 
 
 class Executor:
-    def __init__(self, spec: SweepSpec, out_dir: Path, prom_url: str = "http://localhost:9090", dry_run=False):
+    def __init__(self, spec: SweepSpec, out_dir: Path, prom_url: str = "http://127.0.0.1:9090", dry_run=False):
         self.spec = spec
         self.protocol: Protocol = spec.protocol
         self.out_dir = Path(out_dir)
