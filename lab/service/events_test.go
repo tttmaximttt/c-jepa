@@ -91,4 +91,29 @@ func TestWorkerInsertIsIdempotent(t *testing.T) {
 	if n := count("item_id = 7"); n != 2 {
 		t.Fatalf("http writes: %d rows, want 2", n)
 	}
+
+	// A permanently invalid event is quarantined durably, then valid traffic continues.
+	bad := kafka.Message{Topic: "events", Partition: 0, Offset: 100, Key: []byte("2147483648"),
+		Value: []byte("1"), Headers: []kafka.Header{{Key: eventIDHeader, Value: []byte("evt-bad")}}}
+	good := kafka.Message{Topic: "events", Partition: 0, Offset: 101, Key: []byte("43"),
+		Value: []byte("1"), Headers: []kafka.Header{{Key: eventIDHeader, Value: []byte("evt-good")}}}
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for _, m := range []kafka.Message{bad, bad, good} { // bad is redelivered once
+		if !app.processWithRetry(tctx, m) {
+			t.Fatalf("offset %d did not complete", m.Offset)
+		}
+	}
+	var n int
+	var key, cause string
+	if err := pool.QueryRow(ctx, `SELECT count(*), min(msg_key), min(error) FROM dead_letters
+		WHERE event_id = 'evt-bad' AND kafka_partition = 0 AND kafka_offset = 100`).Scan(&n, &key, &cause); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || key != "2147483648" || cause == "" {
+		t.Fatalf("dead letter: n=%d key=%q error=%q", n, key, cause)
+	}
+	if c := count("event_id = $1", "evt-good"); c != 1 {
+		t.Fatalf("valid event after the bad one: %d rows", c)
+	}
 }

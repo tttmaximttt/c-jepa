@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -130,5 +131,59 @@ func TestCommitsAreMonotonic(t *testing.T) {
 	c.flush(context.Background())
 	if len(got) != 1 || got[0] != 10 {
 		t.Fatalf("commits = %v", got)
+	}
+}
+
+func TestCompletionsDuringBackoffDoNotRetryEarly(t *testing.T) {
+	var mu sync.Mutex
+	attempts := map[int]int{}
+	lastTried := map[int]int64{}
+	commit := func(_ context.Context, ms ...kafka.Message) error {
+		mu.Lock()
+		defer mu.Unlock()
+		attempts[ms[0].Partition]++
+		lastTried[ms[0].Partition] = ms[0].Offset
+		if ms[0].Partition == 0 {
+			return errors.New("coordinator not available")
+		}
+		return nil
+	}
+	c := newCommitter(commit, 300*time.Millisecond, time.Second)
+	in := make(chan kafka.Message)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.run(ctx, in)
+
+	in <- msg(0, 1) // first attempt fails, partition 0 backs off for 300 ms
+	for off := int64(2); off < 50; off++ {
+		in <- msg(0, off) // completions arriving at a high rate during the backoff
+	}
+	in <- msg(1, 7) // a healthy partition
+	deadline := time.Now().Add(time.Second)
+	for {
+		if off, ok := c.Committed(1); ok && off == 7 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("healthy partition 1 was not committed during partition 0's backoff")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mu.Lock()
+	got := attempts[0]
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("partition 0 retried %d times during its backoff, want 1 attempt", got)
+	}
+	// After the backoff, one coalesced attempt carries the newest offset.
+	time.Sleep(350 * time.Millisecond)
+	mu.Lock()
+	got, tried := attempts[0], lastTried[0]
+	mu.Unlock()
+	if got != 2 {
+		t.Fatalf("want exactly 1 retry after the backoff, got %d attempts", got)
+	}
+	if tried != 49 {
+		t.Fatalf("retry committed offset %d, want the coalesced newest offset 49", tried)
 	}
 }

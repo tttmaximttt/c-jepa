@@ -63,7 +63,11 @@ concurrency, and latency/error injection. Kafka workers retry a failed message w
 backoff and commit only the contiguous prefix of finished offsets per partition, so a
 failed database write is never skipped. At most `WORKER_MAX_OUTSTANDING` (1000) fetched
 messages wait behind an unfinished one before fetching pauses, and failed commits are
-retried with backoff. Each event carries a producer-assigned id stored in the unique
+retried with per-partition backoff (a failing partition does not slow the others,
+and completions during its backoff are coalesced into the next attempt). Keys must be
+32-bit integers: the API answers 400 otherwise. A message that can never succeed
+(invalid key, Postgres data or constraint error) is written to the `dead_letters` table
+and then committed past, so it cannot block its partition. Each event carries a producer-assigned id stored in the unique
 `orders.event_id`, so retries and redeliveries never write twice. It exports Prometheus metrics on `/metrics`.
 
 ## Adding a knob

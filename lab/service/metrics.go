@@ -24,6 +24,7 @@ var (
 	messageE2E               prometheus.Histogram
 	messageRetries           prometheus.Counter
 	commitErrors             prometheus.Counter
+	messagesQuarantined      prometheus.Counter
 )
 
 func registerMetrics(service string) {
@@ -71,7 +72,10 @@ func registerMetrics(service string) {
 	commitErrors = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "cjepa_kafka_commit_errors_total", Help: "Failed Kafka offset commits.", ConstLabels: c})
 
-	prometheus.MustRegister(messageRetries, commitErrors,
+	messagesQuarantined = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "cjepa_messages_quarantined_total", Help: "Permanently failing messages moved to dead_letters.", ConstLabels: c})
+
+	prometheus.MustRegister(messageRetries, commitErrors, messagesQuarantined,
 		requestsTotal, requestDuration, inflight, queueDepth, queueWait,
 		downstreamDuration, downstreamErrors, cacheRequests, dbQueryDuration, dbPoolAcquired,
 		dbPoolMax, dbPoolAcquireWaitSeconds, dbPoolEmptyAcquires, consumerLag, messagesProcessed, messageE2E)

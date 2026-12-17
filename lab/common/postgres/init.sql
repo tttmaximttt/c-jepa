@@ -16,4 +16,19 @@ CREATE TABLE orders (
   event_id   TEXT UNIQUE
 );
 CREATE INDEX orders_item_id ON orders (item_id);
+
+-- Kafka messages that can never be processed (invalid key, data/constraint errors).
+-- The worker records them here before committing past them, so they are not lost.
+CREATE TABLE dead_letters (
+  id              BIGSERIAL PRIMARY KEY,
+  event_id        TEXT UNIQUE,
+  topic           TEXT NOT NULL,
+  kafka_partition INTEGER NOT NULL,
+  kafka_offset    BIGINT NOT NULL,
+  msg_key         TEXT NOT NULL,
+  msg_value       TEXT NOT NULL,
+  error           TEXT NOT NULL,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 ANALYZE;

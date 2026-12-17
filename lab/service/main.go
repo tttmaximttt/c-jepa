@@ -160,6 +160,14 @@ func (a *App) handleWork(w http.ResponseWriter, r *http.Request) {
 		key = strconv.Itoa(rand.IntN(10000))
 	}
 	code := http.StatusOK
+	// Reject keys that cannot be stored (orders.item_id is INTEGER) before anything is
+	// cached, published or written: a bad key in Kafka would be a permanent failure.
+	if _, err := parseKey(key); err != nil {
+		code = http.StatusBadRequest
+		requestsTotal.WithLabelValues(op, strconv.Itoa(code)).Inc()
+		http.Error(w, err.Error(), code)
+		return
+	}
 	defer func() {
 		requestsTotal.WithLabelValues(op, strconv.Itoa(code)).Inc()
 		requestDuration.WithLabelValues(op).Observe(time.Since(start).Seconds())
@@ -203,6 +211,9 @@ var errInjected = errors.New("injected error")
 // process handles one request or consumed message. eventID is the producer-assigned
 // identity of a Kafka event ("" for HTTP requests); it makes worker writes idempotent.
 func (a *App) process(ctx context.Context, op, key, eventID string) error {
+	if _, err := parseKey(key); err != nil {
+		return err // permanent: retrying cannot fix the input
+	}
 	if a.cfg.InjectLatency > 0 {
 		time.Sleep(a.cfg.InjectLatency)
 	}
@@ -276,9 +287,11 @@ func (a *App) callDownstream(ctx context.Context, base, op, key string) error {
 }
 
 func (a *App) dbOp(ctx context.Context, op, key, eventID string) error {
-	id, _ := strconv.Atoi(key)
+	id, err := parseKey(key)
+	if err != nil {
+		return err
+	}
 	start := time.Now()
-	var err error
 	if op == "write" {
 		_, err = a.db.Exec(ctx, insertOrderSQL, id, "x", nullIfEmpty(eventID))
 	} else {
@@ -363,9 +376,25 @@ func (a *App) runWorker(ctx context.Context) {
 // processWithRetry retries a failed message (e.g. Postgres restarting) with capped
 // exponential backoff until it succeeds. It returns false only on shutdown, in which
 // case the message must not be committed.
+// processWithRetry retries transient failures (e.g. Postgres restarting) with capped
+// exponential backoff until success. A permanent failure (invalid input, constraint or
+// data errors) is quarantined to the dead_letters table instead, so it cannot block its
+// partition forever. It returns true when the message may be committed and false only
+// on shutdown, in which case the message stays uncommitted and is redelivered.
 func (a *App) processWithRetry(ctx context.Context, m kafka.Message) bool {
 	start := time.Now()
 	backoff := 50 * time.Millisecond
+	wait := func() bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(backoff):
+		}
+		if backoff < 2*time.Second {
+			backoff *= 2
+		}
+		return true
+	}
 	for {
 		inflight.Inc()
 		err := a.process(ctx, "write", string(m.Key), eventIDOf(m))
@@ -379,14 +408,24 @@ func (a *App) processWithRetry(ctx context.Context, m kafka.Message) bool {
 			return true
 		}
 		messagesProcessed.WithLabelValues("error").Inc()
-		messageRetries.Inc()
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(backoff):
+		if isPermanent(err) {
+			// Durable before advancing: keep retrying the quarantine write itself.
+			for {
+				qerr := a.quarantine(ctx, m, err)
+				if qerr == nil {
+					messagesQuarantined.Inc()
+					log.Printf("quarantined partition=%d offset=%d key=%q: %v", m.Partition, m.Offset, m.Key, err)
+					return true
+				}
+				log.Printf("quarantine partition=%d offset=%d: %v (will retry)", m.Partition, m.Offset, qerr)
+				if !wait() {
+					return false
+				}
+			}
 		}
-		if backoff < 2*time.Second {
-			backoff *= 2
+		messageRetries.Inc()
+		if !wait() {
+			return false
 		}
 	}
 }

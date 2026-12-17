@@ -83,15 +83,21 @@ func (t *offsetTracker) Complete(m kafka.Message) (kafka.Message, bool) {
 }
 
 // committer is the only goroutine that commits offsets. It keeps the highest pending
-// offset per partition and retries failed commits with capped exponential backoff
-// until they succeed or ctx is cancelled, so an idle partition's last commit is not
-// lost to a transient error. Commits per partition are monotonic.
+// offset per partition and retries a failed commit with capped exponential backoff
+// until it succeeds or ctx is cancelled, so an idle partition's last commit is not
+// lost to a transient error. Backoff is per partition: completions that arrive while a
+// partition is backing off only advance its pending offset (coalesced into the next
+// attempt), and never trigger an early retry or delay other partitions' commits.
+// Commits per partition are monotonic.
 type committer struct {
 	commit      func(context.Context, ...kafka.Message) error
 	pending     map[int]kafka.Message
 	committed   map[int]int64
+	notBefore   map[int]time.Time     // next allowed attempt for a failing partition
+	backoff     map[int]time.Duration // current backoff for a failing partition
 	minBackoff  time.Duration
 	maxBackoff  time.Duration
+	now         func() time.Time
 	mu          sync.Mutex // guards committed for Committed()
 	onCommitted func(kafka.Message)
 }
@@ -99,7 +105,8 @@ type committer struct {
 func newCommitter(commit func(context.Context, ...kafka.Message) error, minBackoff, maxBackoff time.Duration) *committer {
 	return &committer{
 		commit: commit, pending: map[int]kafka.Message{}, committed: map[int]int64{},
-		minBackoff: minBackoff, maxBackoff: maxBackoff,
+		notBefore: map[int]time.Time{}, backoff: map[int]time.Duration{},
+		minBackoff: minBackoff, maxBackoff: maxBackoff, now: time.Now,
 	}
 }
 
@@ -121,15 +128,29 @@ func (c *committer) offer(m kafka.Message) {
 	c.pending[m.Partition] = m
 }
 
-// flush tries to commit every pending partition; it reports whether all succeeded.
+// flush commits every pending partition that is not backing off; it reports whether
+// every attempted commit succeeded.
 func (c *committer) flush(ctx context.Context) bool {
 	ok := true
+	now := c.now()
 	for part, m := range c.pending {
+		if t, waiting := c.notBefore[part]; waiting && now.Before(t) {
+			continue
+		}
 		if err := c.commit(ctx, m); err != nil {
 			if commitErrors != nil {
 				commitErrors.Inc()
 			}
-			log.Printf("commit partition=%d offset=%d: %v (will retry)", part, m.Offset, err)
+			b := c.backoff[part]
+			if b == 0 {
+				b = c.minBackoff
+			}
+			c.notBefore[part] = now.Add(b)
+			if b *= 2; b > c.maxBackoff {
+				b = c.maxBackoff
+			}
+			c.backoff[part] = b
+			log.Printf("commit partition=%d offset=%d: %v (retry in %s)", part, m.Offset, err, c.notBefore[part].Sub(now))
 			ok = false
 			continue
 		}
@@ -137,6 +158,8 @@ func (c *committer) flush(ctx context.Context) bool {
 		c.committed[part] = m.Offset
 		c.mu.Unlock()
 		delete(c.pending, part)
+		delete(c.notBefore, part)
+		delete(c.backoff, part)
 		if c.onCommitted != nil {
 			c.onCommitted(m)
 		}
@@ -144,28 +167,31 @@ func (c *committer) flush(ctx context.Context) bool {
 	return ok
 }
 
+// nextDeadline is the earliest retry time among pending partitions that are backing off.
+func (c *committer) nextDeadline() (time.Time, bool) {
+	var next time.Time
+	found := false
+	for part := range c.pending {
+		if t, ok := c.notBefore[part]; ok && (!found || t.Before(next)) {
+			next, found = t, true
+		}
+	}
+	return next, found
+}
+
 func (c *committer) run(ctx context.Context, in <-chan kafka.Message) {
-	var retry <-chan time.Time
-	backoff := c.minBackoff
 	for {
+		var retry <-chan time.Time
+		if t, ok := c.nextDeadline(); ok {
+			retry = time.After(time.Until(t))
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case m := <-in:
 			c.offer(m)
 		case <-retry:
-			retry = nil
 		}
-		if len(c.pending) == 0 {
-			continue
-		}
-		if c.flush(ctx) {
-			backoff, retry = c.minBackoff, nil
-		} else if retry == nil {
-			retry = time.After(backoff)
-			if backoff *= 2; backoff > c.maxBackoff {
-				backoff = c.maxBackoff
-			}
-		}
+		c.flush(ctx)
 	}
 }

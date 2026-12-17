@@ -1,9 +1,14 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
+	"fmt"
+	"strconv"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/segmentio/kafka-go"
 )
 
@@ -42,4 +47,51 @@ func nullIfEmpty(s string) any {
 		return nil
 	}
 	return s
+}
+
+// permanentError marks a failure that retrying cannot fix.
+type permanentError struct{ err error }
+
+func (e permanentError) Error() string { return e.err.Error() }
+func (e permanentError) Unwrap() error { return e.err }
+
+// parseKey validates a request/event key: it is stored in orders.item_id (INTEGER), so
+// it must fit a signed 32-bit integer.
+func parseKey(key string) (int32, error) {
+	v, err := strconv.ParseInt(key, 10, 32)
+	if err != nil {
+		return 0, permanentError{fmt.Errorf("invalid key %q: must be a 32-bit integer", key)}
+	}
+	return int32(v), nil
+}
+
+// isPermanent reports whether err cannot succeed on retry: invalid input, or Postgres
+// data exceptions (SQLSTATE class 22) and integrity violations (class 23).
+func isPermanent(err error) bool {
+	var p permanentError
+	if errors.As(err, &p) {
+		return true
+	}
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && len(pg.Code) >= 2 {
+		return pg.Code[:2] == "22" || pg.Code[:2] == "23"
+	}
+	return false
+}
+
+const insertDeadLetterSQL = `INSERT INTO dead_letters
+  (event_id, topic, kafka_partition, kafka_offset, msg_key, msg_value, error)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (event_id) DO NOTHING`
+
+// quarantine durably records a permanently failing message so it can be inspected and
+// replayed, after which its offset may be committed. Without a database (no PG_DSN)
+// the message is only logged and counted.
+func (a *App) quarantine(ctx context.Context, m kafka.Message, cause error) error {
+	if a.db == nil {
+		return nil
+	}
+	_, err := a.db.Exec(ctx, insertDeadLetterSQL, nullIfEmpty(eventIDOf(m)), m.Topic, m.Partition,
+		m.Offset, string(m.Key), string(m.Value), cause.Error())
+	return err
 }
