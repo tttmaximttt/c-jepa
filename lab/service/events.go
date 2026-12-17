@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/segmentio/kafka-go"
@@ -91,7 +92,25 @@ func (a *App) quarantine(ctx context.Context, m kafka.Message, cause error) erro
 	if a.db == nil {
 		return nil
 	}
-	_, err := a.db.Exec(ctx, insertDeadLetterSQL, nullIfEmpty(eventIDOf(m)), m.Topic, m.Partition,
-		m.Offset, string(m.Key), string(m.Value), cause.Error())
+	// Key, value and event id are stored as raw bytes (BYTEA): a bad message may hold
+	// bytes TEXT cannot store (e.g. NUL), and the quarantine write itself must not fail.
+	var eventID []byte
+	if id := eventIDOf(m); id != "" {
+		eventID = []byte(id)
+	}
+	_, err := a.db.Exec(ctx, insertDeadLetterSQL, eventID, safeText(m.Topic), m.Partition,
+		m.Offset, nonNil(m.Key), nonNil(m.Value), safeText(cause.Error()))
 	return err
+}
+
+// safeText makes a string storable in a Postgres TEXT column: valid UTF-8, no NUL.
+func safeText(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "\\0")
+}
+
+func nonNil(b []byte) []byte {
+	if b == nil {
+		return []byte{}
+	}
+	return b
 }

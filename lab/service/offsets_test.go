@@ -187,3 +187,34 @@ func TestCompletionsDuringBackoffDoNotRetryEarly(t *testing.T) {
 		t.Fatalf("retry committed offset %d, want the coalesced newest offset 49", tried)
 	}
 }
+
+func TestBackoffStartsWhenSlowFailureReturns(t *testing.T) {
+	clock := time.Unix(1000, 0)
+	var attempts int
+	c := newCommitter(func(_ context.Context, _ ...kafka.Message) error {
+		attempts++
+		clock = clock.Add(500 * time.Millisecond) // the failing commit takes 500 ms
+		return errors.New("request timed out")
+	}, 50*time.Millisecond, time.Second)
+	c.now = func() time.Time { return clock }
+
+	c.offer(msg(0, 1))
+	c.flush(context.Background())
+	if want := clock.Add(50 * time.Millisecond); !c.notBefore[0].Equal(want) {
+		t.Fatalf("deadline %v, want %v (full backoff after the failure returned)", c.notBefore[0], want)
+	}
+	c.flush(context.Background()) // immediately again: still backing off
+	if attempts != 1 {
+		t.Fatalf("retried %d times before the backoff elapsed", attempts-1)
+	}
+	clock = clock.Add(49 * time.Millisecond)
+	c.flush(context.Background())
+	if attempts != 1 {
+		t.Fatal("retried 1 ms before the deadline")
+	}
+	clock = clock.Add(time.Millisecond)
+	c.flush(context.Background())
+	if attempts != 2 {
+		t.Fatalf("no retry at the deadline (%d attempts)", attempts)
+	}
+}

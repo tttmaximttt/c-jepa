@@ -132,12 +132,14 @@ func (c *committer) offer(m kafka.Message) {
 // every attempted commit succeeded.
 func (c *committer) flush(ctx context.Context) bool {
 	ok := true
-	now := c.now()
 	for part, m := range c.pending {
-		if t, waiting := c.notBefore[part]; waiting && now.Before(t) {
+		if t, waiting := c.notBefore[part]; waiting && c.now().Before(t) {
 			continue
 		}
 		if err := c.commit(ctx, m); err != nil {
+			// The deadline starts when the failure returns, not when the flush began: a
+			// slow failing commit must not leave a deadline already in the past.
+			failedAt := c.now()
 			if commitErrors != nil {
 				commitErrors.Inc()
 			}
@@ -145,12 +147,12 @@ func (c *committer) flush(ctx context.Context) bool {
 			if b == 0 {
 				b = c.minBackoff
 			}
-			c.notBefore[part] = now.Add(b)
+			c.notBefore[part] = failedAt.Add(b)
 			if b *= 2; b > c.maxBackoff {
 				b = c.maxBackoff
 			}
 			c.backoff[part] = b
-			log.Printf("commit partition=%d offset=%d: %v (retry in %s)", part, m.Offset, err, c.notBefore[part].Sub(now))
+			log.Printf("commit partition=%d offset=%d: %v (retry in %s)", part, m.Offset, err, c.notBefore[part].Sub(failedAt))
 			ok = false
 			continue
 		}

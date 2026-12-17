@@ -106,8 +106,8 @@ func TestWorkerInsertIsIdempotent(t *testing.T) {
 	}
 	var n int
 	var key, cause string
-	if err := pool.QueryRow(ctx, `SELECT count(*), min(msg_key), min(error) FROM dead_letters
-		WHERE event_id = 'evt-bad' AND kafka_partition = 0 AND kafka_offset = 100`).Scan(&n, &key, &cause); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT count(*), min(convert_from(msg_key, 'UTF8')), min(error) FROM dead_letters
+		WHERE event_id = 'evt-bad'::bytea AND kafka_partition = 0 AND kafka_offset = 100`).Scan(&n, &key, &cause); err != nil {
 		t.Fatal(err)
 	}
 	if n != 1 || key != "2147483648" || cause == "" {
@@ -115,5 +115,49 @@ func TestWorkerInsertIsIdempotent(t *testing.T) {
 	}
 	if c := count("event_id = $1", "evt-good"); c != 1 {
 		t.Fatalf("valid event after the bad one: %d rows", c)
+	}
+
+	// Bytes TEXT cannot store (NUL) in the key or the event id: the quarantine write
+	// must still succeed, preserving the raw bytes, and traffic behind it continues.
+	nulKey := kafka.Message{Topic: "events", Partition: 1, Offset: 5, Key: []byte("4\x002"),
+		Value: []byte("v\x00"), Headers: []kafka.Header{{Key: eventIDHeader, Value: []byte("evt-nul-key")}}}
+	nulID := kafka.Message{Topic: "events", Partition: 1, Offset: 6, Key: []byte("44"),
+		Value: []byte("1"), Headers: []kafka.Header{{Key: eventIDHeader, Value: []byte("evt\x00id")}}}
+	after := kafka.Message{Topic: "events", Partition: 1, Offset: 7, Key: []byte("45"),
+		Value: []byte("1"), Headers: []kafka.Header{{Key: eventIDHeader, Value: []byte("evt-after-nul")}}}
+	tr := newOffsetTracker(4)
+	var committed int64 = -1
+	for _, m := range []kafka.Message{nulKey, nulID, after} {
+		if err := tr.Add(tctx, m); err != nil {
+			t.Fatalf("partition blocked at offset %d", m.Offset)
+		}
+		if !app.processWithRetry(tctx, m) {
+			t.Fatalf("offset %d never completed (quarantine retried forever?)", m.Offset)
+		}
+		if last, ok := tr.Complete(m); ok {
+			committed = last.Offset
+		}
+	}
+	if committed != 7 {
+		t.Fatalf("committed through %d, want 7", committed)
+	}
+	var rawKey, rawValue []byte
+	if err := pool.QueryRow(ctx, `SELECT msg_key, msg_value FROM dead_letters WHERE kafka_partition = 1 AND kafka_offset = 5`).
+		Scan(&rawKey, &rawValue); err != nil {
+		t.Fatal(err)
+	}
+	if string(rawKey) != "4\x002" || string(rawValue) != "v\x00" {
+		t.Fatalf("raw bytes not preserved: key=%q value=%q", rawKey, rawValue)
+	}
+	var idRows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM dead_letters WHERE event_id = $1`, []byte("evt\x00id")).
+		Scan(&idRows); err != nil {
+		t.Fatal(err)
+	}
+	if idRows != 1 {
+		t.Fatalf("NUL event id quarantined %d times, want 1", idRows)
+	}
+	if c := count("event_id = $1", "evt-after-nul"); c != 1 {
+		t.Fatalf("valid event after NUL messages: %d rows", c)
 	}
 }

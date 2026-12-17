@@ -21,12 +21,13 @@ CREATE INDEX orders_item_id ON orders (item_id);
 -- The worker records them here before committing past them, so they are not lost.
 CREATE TABLE dead_letters (
   id              BIGSERIAL PRIMARY KEY,
-  event_id        TEXT UNIQUE,
+  -- Raw bytes: a message that failed may hold bytes TEXT cannot store (e.g. NUL).
+  event_id        BYTEA UNIQUE,
   topic           TEXT NOT NULL,
   kafka_partition INTEGER NOT NULL,
   kafka_offset    BIGINT NOT NULL,
-  msg_key         TEXT NOT NULL,
-  msg_value       TEXT NOT NULL,
+  msg_key         BYTEA NOT NULL,
+  msg_value       BYTEA NOT NULL,
   error           TEXT NOT NULL,
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
