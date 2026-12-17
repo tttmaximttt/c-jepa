@@ -4,6 +4,7 @@ import subprocess
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pyarrow.parquet as pq
 import pytest
@@ -191,9 +192,52 @@ def test_container_cli_and_overrides_from_env(tiny_spec, tmp_path, monkeypatch):
     r = next(x for x in plan_sweep(tiny_spec) if x.system_id == "shop" and not x.is_control)
     ex = Executor(tiny_spec, tmp_path, dry_run=True)
     ex.run_one(r)
-    up = next(c for c in posix_cmds(ex.commands) if " up -d --wait" in c)
-    assert up.startswith("podman compose -f ") and "common/podman.override.yml" in up
-    assert any(c.startswith("podman kill --signal SIGINT") for c in ex.commands)
+    import shlex
+
     from cjepa.lab.systems import LAB_DIR
 
-    assert (LAB_DIR / "common" / "podman.override.yml").exists()
+    up = shlex.split(next(c for c in ex.commands if " up -d --wait" in c))
+    override = str(LAB_DIR / "common" / "podman.override.yml")
+    assert up[:2] == ["podman", "compose"]
+    i = up.index(override)  # the exact path podman receives, on any platform
+    assert up[i - 1] == "-f" and (LAB_DIR / "common" / "podman.override.yml").exists()
+    assert any(c.startswith("podman kill --signal SIGINT") for c in ex.commands)
+
+
+@pytest.mark.parametrize(("env", "explicit", "want"), [
+    (None, None, "http://127.0.0.1:9090"),
+    ("", None, "http://127.0.0.1:9090"),  # empty behaves like compose's :- fallback
+    ("19090", None, "http://127.0.0.1:19090"),
+    ("19090", "http://10.0.0.5:9999", "http://10.0.0.5:9999"),  # explicit URL wins
+])
+def test_prometheus_url_resolution(tiny_spec, tmp_path, monkeypatch, env, explicit, want):
+    if env is None:
+        monkeypatch.delenv("LAB_PROMETHEUS_PORT", raising=False)
+    else:
+        monkeypatch.setenv("LAB_PROMETHEUS_PORT", env)
+    ex = Executor(tiny_spec, tmp_path, prom_url=explicit, dry_run=True)
+    assert ex.prom_url == want and ex.prom.base_url == want
+
+
+def test_cli_passes_prometheus_through(tiny_spec, tmp_path, monkeypatch):
+    from cjepa import cli
+    from cjepa.runner import execute as ex_mod
+
+    seen = {}
+
+    class Spy(ex_mod.Executor):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            seen["url"] = self.prom_url
+
+        def run_all(self, runs):
+            pass
+
+    monkeypatch.setattr(ex_mod, "Executor", Spy)
+    monkeypatch.setenv("LAB_PROMETHEUS_PORT", "19090")
+    spec = str(Path(__file__).parent / "fixtures" / "tiny-sweep.yaml")
+    cli.main(["sweep", "run", spec, "--out", str(tmp_path), "--dry-run", "--limit", "1"])
+    assert seen["url"] == "http://127.0.0.1:19090"
+    cli.main(["sweep", "run", spec, "--out", str(tmp_path), "--dry-run", "--limit", "1",
+              "--prometheus", "http://127.0.0.1:1"])
+    assert seen["url"] == "http://127.0.0.1:1"

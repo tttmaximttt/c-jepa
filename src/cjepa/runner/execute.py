@@ -60,6 +60,14 @@ class TeardownError(RuntimeError):
     project would fail on the ports and record failed rows that a resume would skip."""
 
 
+def default_prometheus_url() -> str:
+    """Where the lab's Prometheus is published: LAB_PROMETHEUS_PORT (empty or unset means
+    9090, like compose's ``:-`` fallback), on 127.0.0.1 (Windows resolves localhost to
+    ::1 first, which Podman's port forward accepts but never answers)."""
+    port = os.environ.get("LAB_PROMETHEUS_PORT") or "9090"
+    return f"http://127.0.0.1:{port}"
+
+
 def container_cli() -> str:
     """Container CLI: ``docker`` (default) or ``podman``, from CJEPA_CONTAINER_CLI."""
     return os.environ.get("CJEPA_CONTAINER_CLI", "docker")
@@ -115,11 +123,12 @@ def _git_sha() -> str | None:
 
 
 class Executor:
-    def __init__(self, spec: SweepSpec, out_dir: Path, prom_url: str = "http://127.0.0.1:9090", dry_run=False):
+    def __init__(self, spec: SweepSpec, out_dir: Path, prom_url: str | None = None, dry_run=False):
         self.spec = spec
         self.protocol: Protocol = spec.protocol
         self.out_dir = Path(out_dir)
-        self.prom = PromClient(prom_url)
+        self.prom_url = prom_url or default_prometheus_url()
+        self.prom = PromClient(self.prom_url)
         self.dry_run = dry_run
         self.git_sha = _git_sha()
         self.commands: list[str] = []

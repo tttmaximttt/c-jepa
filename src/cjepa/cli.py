@@ -44,10 +44,7 @@ def _run(a) -> None:
         runs = [r for r in runs if r.system_id == a.system]
     if a.limit:
         runs = runs[: a.limit]
-    import os
-
-    prom = a.prometheus or f"http://127.0.0.1:{os.environ.get('LAB_PROMETHEUS_PORT', '9090')}"
-    ex = Executor(spec, Path(a.out), prom_url=prom, dry_run=a.dry_run)
+    ex = Executor(spec, Path(a.out), prom_url=a.prometheus, dry_run=a.dry_run)
     ex.run_all(runs)
 
 
