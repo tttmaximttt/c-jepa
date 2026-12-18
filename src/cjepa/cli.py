@@ -42,10 +42,16 @@ def _run(a) -> None:
     runs = plan_sweep(spec)
     if a.system:
         runs = [r for r in runs if r.system_id == a.system]
+    rerun = frozenset(a.rerun or ())
+    if rerun:
+        unknown = rerun - {r.run_id for r in runs}
+        if unknown:
+            raise SystemExit(f"--rerun: not in this plan: {', '.join(sorted(unknown))}")
+        runs = [r for r in runs if r.run_id in rerun]
     if a.limit:
         runs = runs[: a.limit]
     ex = Executor(spec, Path(a.out), prom_url=a.prometheus, dry_run=a.dry_run)
-    ex.run_all(runs)
+    ex.run_all(runs, rerun=rerun)
 
 
 def _synth(a) -> None:
@@ -107,6 +113,8 @@ def main(argv: list[str] | None = None) -> None:
     rn.add_argument("--prometheus", default=None,
                     help="Prometheus URL (default: http://127.0.0.1:$LAB_PROMETHEUS_PORT, port 9090)")
     rn.add_argument("--dry-run", action="store_true", help="print docker commands, do not run")
+    rn.add_argument("--rerun", nargs="+", metavar="RUN_ID",
+                    help="run only these runs, again; old records move to records/superseded/")
     rn.set_defaults(fn=_run)
 
     sy = sub.add_parser("synth", help="generate a synthetic dataset (pipeline testing only)")

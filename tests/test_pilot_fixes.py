@@ -1,0 +1,108 @@
+"""Regression tests for problems found in the Windows/Podman pilot (2026-12-17)."""
+
+import gzip
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from cjepa.runner.collect import k6_coverage_ok, k6_stale_address_errors, k6_window_metrics
+from cjepa.runner.execute import Executor, also_recreated, parse_container_ids
+
+T0 = datetime(2026, 1, 1, tzinfo=UTC)
+T1 = T0 + timedelta(seconds=60)
+HEADER = ("metric_name,timestamp,metric_value,check,error,error_code,expected_response,group,"
+          "method,name,proto,scenario,service,status,subproto,tls_version,url,extra_tags,metadata")
+
+
+def _csv(tmp_path: Path, rows: list[tuple[float, int, str]], header: str = HEADER) -> Path:
+    """rows: (seconds after T0, http status, error_code). One http_reqs and one
+    http_req_duration line per request, like k6 writes."""
+    cols = header.split(",")
+    lines = [header]
+    for dt, status, code in rows:
+        ts = int(T0.timestamp() + dt)
+        for metric, value in (("http_reqs", 1), ("http_req_duration", 5.0)):
+            row = dict.fromkeys(cols, "")
+            row.update(metric_name=metric, timestamp=str(ts), metric_value=str(value),
+                       status=str(status), error_code=code)
+            lines.append(",".join(row[c] for c in cols))
+    p = tmp_path / "k6.csv.gz"
+    with gzip.open(p, "wt") as f:
+        f.write("\n".join(lines) + "\n")
+    return p
+
+
+def test_dial_timeouts_after_recreate_are_counted(tmp_path):
+    # The pilot pattern: requests keep flowing (so coverage passes), but many of them
+    # fail with dial timeouts against the old container address.
+    rows = [(i * 0.5, 200, "") for i in range(120)] + [(i * 0.5, 0, "1211") for i in range(40)]
+    csv = _csv(tmp_path, rows)
+    assert k6_coverage_ok(csv, T0, T1, max_gap_s=5)
+    assert k6_stale_address_errors(csv, T0, T1) == (40, 160)
+
+
+@pytest.mark.parametrize("code,stale", [("1101", True), ("1100", True), ("1211", True),
+                                        ("1212", False), ("1220", False), ("1050", False)])
+def test_only_dns_and_dial_timeout_codes_count(tmp_path, code, stale):
+    # Refused/reset connections can be a real effect (a crashing service), so they stay in.
+    csv = _csv(tmp_path, [(1, 0, code), (2, 200, "")])
+    assert k6_stale_address_errors(csv, T0, T1) == (int(stale), 2)
+
+
+def test_csv_without_error_code_column(tmp_path):
+    header = "metric_name,timestamp,metric_value"
+    csv = _csv(tmp_path, [(1, 200, "")], header=header)
+    assert k6_stale_address_errors(csv, T0, T1) == (0, 1)
+    assert k6_window_metrics(csv, T0, T1)
+
+
+def test_workload_disables_k6_dns_cache():
+    src = (Path(__file__).parents[1] / "lab" / "load" / "workload.js").read_text()
+    assert 'dns: { ttl: "0"' in src
+
+
+@pytest.mark.parametrize("sep", ["-", "_"])  # docker compose, podman-compose
+def test_parse_container_ids(sep):
+    out = (f"aaa shop{sep}api{sep}1\nbbb shop{sep}orders{sep}1\nccc shop{sep}postgres{sep}1\n"
+           f"ddd catalog{sep}api{sep}1\neee cjepa-k6-x\n")
+    assert parse_container_ids(out, "shop") == {"api": "aaa", "orders": "bbb", "postgres": "ccc"}
+
+
+def test_also_recreated_names_untouched_services_with_new_containers():
+    before = {"api": "a1", "orders": "o1", "postgres": "p1", "prometheus": "m1"}
+    after = {"api": "a2", "orders": "o2", "postgres": "p2", "prometheus": "m1"}
+    assert also_recreated(before, after, {"postgres"}) == ["api", "orders"]
+    assert also_recreated(before, dict(before, postgres="p2"), {"postgres"}) == []
+
+
+def test_rerun_supersedes_old_record(tiny_spec, tiny_records, tmp_path):
+    from cjepa.schema.parquet import write_records
+
+    rec = tiny_records[0]
+    write_records([rec], tmp_path / "records" / f"{rec.run_id}.parquet")
+    ex = Executor(tiny_spec, tmp_path)
+    assert rec.run_id in ex.done_run_ids()
+    ex.supersede(rec.run_id)
+    assert rec.run_id not in ex.done_run_ids()
+    assert len(list((tmp_path / "records" / "superseded").glob(f"{rec.run_id}.*.parquet"))) == 1
+
+
+def test_cli_rerun_selects_only_named_runs(tiny_spec, tmp_path, monkeypatch):
+    from cjepa import cli
+    from cjepa.runner import execute as ex_mod
+    from cjepa.runner.sweep import plan_sweep
+
+    seen = {}
+
+    class Spy(ex_mod.Executor):
+        def run_all(self, runs, rerun=frozenset()):
+            seen["runs"], seen["rerun"] = [r.run_id for r in runs], rerun
+
+    monkeypatch.setattr(ex_mod, "Executor", Spy)
+    spec = str(Path(__file__).parent / "fixtures" / "tiny-sweep.yaml")
+    ids = [r.run_id for r in plan_sweep(tiny_spec)][2:4]
+    cli.main(["sweep", "run", spec, "--out", str(tmp_path), "--dry-run", "--rerun", *ids])
+    assert sorted(seen["runs"]) == sorted(ids) and seen["rerun"] == frozenset(ids)
+    with pytest.raises(SystemExit):
+        cli.main(["sweep", "run", spec, "--out", str(tmp_path), "--dry-run", "--rerun", "nope"])
