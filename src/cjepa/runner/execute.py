@@ -43,7 +43,7 @@ from cjepa.runner.collect import (
 from cjepa.runner.sweep import PlannedRun, SweepSpec
 from cjepa.schema import observations as M
 from cjepa.schema.experiment import ExperimentRecord, Protocol, RunStatus
-from cjepa.schema.parquet import write_records
+from cjepa.schema.parquet import SUPERSEDED_DIR, write_records
 
 log = logging.getLogger(__name__)
 
@@ -107,16 +107,25 @@ class Compose:
         return _exec(self._base() + list(args), self.commands, self.dry_run, background, check)
 
     def container_ids(self) -> dict[str, str]:
-        """Service name -> container id for this project's containers. The project is the
-        compose file's directory (the system id); docker names containers
-        ``<project>-<service>-1``, podman-compose ``<project>_<service>_1``."""
+        """Service name -> container id for this project's containers. Docker names
+        containers ``<project>-<service>-1``, podman-compose ``<project>_<service>_1``."""
         if self.dry_run:
             return {}
         out = subprocess.run(
             [container_cli(), "ps", "-a", "--format", "{{.ID}} {{.Names}}"],
             capture_output=True, text=True, check=False,
         ).stdout
-        return parse_container_ids(out, self.system_id)
+        return parse_container_ids(out, project_name(self.system_id))
+
+
+def project_name(system_id: str) -> str:
+    """The compose project: the top-level ``name:`` of the system's compose file
+    (``cjepa-<system>``), else the file's directory, as compose itself does."""
+    import yaml
+
+    f = compose_file(system_id)
+    name = (yaml.safe_load(Path(f).read_text()) or {}).get("name")
+    return str(name) if name else Path(f).parent.name
 
 
 def parse_container_ids(ps_output: str, project: str) -> dict[str, str]:
@@ -216,7 +225,7 @@ class Executor:
         without losing the old row."""
         f = self.out_dir / "records" / f"{run_id}.parquet"
         if f.exists() and not self.dry_run:
-            dest = self.out_dir / "records" / "superseded"
+            dest = self.out_dir / "records" / SUPERSEDED_DIR
             dest.mkdir(parents=True, exist_ok=True)
             stamp = utcnow().strftime("%Y%m%dT%H%M%SZ")
             os.replace(f, dest / f"{run_id}.{stamp}.parquet")

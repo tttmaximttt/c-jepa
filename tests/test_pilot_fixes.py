@@ -6,8 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from cjepa.runner import execute
 from cjepa.runner.collect import k6_coverage_ok, k6_stale_address_errors, k6_window_metrics
-from cjepa.runner.execute import Executor, also_recreated, parse_container_ids
+from cjepa.runner.execute import Compose, Executor, also_recreated, parse_container_ids
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 T1 = T0 + timedelta(seconds=60)
@@ -106,3 +107,32 @@ def test_cli_rerun_selects_only_named_runs(tiny_spec, tmp_path, monkeypatch):
     assert sorted(seen["runs"]) == sorted(ids) and seen["rerun"] == frozenset(ids)
     with pytest.raises(SystemExit):
         cli.main(["sweep", "run", spec, "--out", str(tmp_path), "--dry-run", "--rerun", "nope"])
+
+
+@pytest.mark.parametrize("sid", ["shop", "events", "catalog"])
+def test_container_ids_use_the_compose_project_name(sid, tmp_path, monkeypatch):
+    # The project is the compose file's `name:` (cjepa-<system>), not the system id.
+    # Matching on the system id found nothing, so "also recreated" never fired.
+    ps = f"aaa cjepa-{sid}_api_1\nbbb cjepa-{sid}_postgres_1\nccc {sid}_stray_1\n"
+
+    class Done:
+        stdout = ps
+
+    monkeypatch.setattr(execute.subprocess, "run", lambda *a, **k: Done())
+    ids = Compose(sid, tmp_path / "x.env").container_ids()
+    assert ids == {"api": "aaa", "postgres": "bbb"}
+
+
+def test_read_records_skips_superseded(tiny_spec, tiny_records, tmp_path):
+    from cjepa.schema.parquet import read_records, write_records
+
+    a, b = tiny_records[0], tiny_records[1]
+    write_records([a], tmp_path / "records" / f"{a.run_id}.parquet")
+    write_records([b], tmp_path / "records" / f"{b.run_id}.parquet")
+    Executor(tiny_spec, tmp_path).supersede(b.run_id)
+    write_records([b], tmp_path / "records" / f"{b.run_id}.parquet")
+    got = read_records(tmp_path / "records")
+    assert sorted(r.run_id for r in got) == sorted([a.run_id, b.run_id])
+    # A superseded file can still be read on its own.
+    old = next((tmp_path / "records" / "superseded").glob("*.parquet"))
+    assert read_records(old)[0].run_id == b.run_id
