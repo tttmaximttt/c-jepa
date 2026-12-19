@@ -106,16 +106,22 @@ class Compose:
     def run(self, *args: str, background: bool = False, check: bool = True) -> subprocess.Popen | None:
         return _exec(self._base() + list(args), self.commands, self.dry_run, background, check)
 
-    def container_ids(self) -> dict[str, str]:
-        """Service name -> container id for this project's containers. Docker names
-        containers ``<project>-<service>-1``, podman-compose ``<project>_<service>_1``."""
+    def container_ids(self) -> dict[str, str] | None:
+        """Service name -> container id for this project's containers, or None when the
+        snapshot could not be taken. Docker names containers ``<project>-<service>-1``,
+        podman-compose ``<project>_<service>_1``."""
         if self.dry_run:
             return {}
-        out = subprocess.run(
-            [container_cli(), "ps", "-a", "--format", "{{.ID}} {{.Names}}"],
-            capture_output=True, text=True, check=False,
-        ).stdout
-        return parse_container_ids(out, project_name(self.system_id))
+        try:
+            res = subprocess.run(
+                [container_cli(), "ps", "-a", "--format", "{{.ID}} {{.Names}}"],
+                capture_output=True, text=True, check=False,
+            )
+        except OSError:
+            return None
+        if res.returncode != 0:
+            return None
+        return parse_container_ids(res.stdout, project_name(self.system_id))
 
 
 def project_name(system_id: str) -> str:
@@ -138,10 +144,21 @@ def parse_container_ids(ps_output: str, project: str) -> dict[str, str]:
     return ids
 
 
-def also_recreated(before: dict[str, str], after: dict[str, str], touched: set[str]) -> list[str]:
+def also_recreated(before: dict[str, str] | None, after: dict[str, str] | None,
+                   touched: set[str]) -> list[str] | None:
     """Services that were not touched but got a new container. ``--no-deps`` should prevent
-    this; podman-compose ignores it and recreates dependents too."""
-    return sorted(s for s, cid in before.items() if s not in touched and after.get(s) != cid)
+    this; podman-compose ignores it and recreates dependents too. Only services present in
+    both snapshots with different ids count. None when either snapshot is unavailable."""
+    if before is None or after is None:
+        return None
+    return sorted(s for s, cid in before.items()
+                  if s not in touched and s in after and after[s] != cid)
+
+
+def recreation_note(extra: list[str] | None) -> str:
+    if extra is None:
+        return "recreation check unavailable"
+    return f"also recreated: {', '.join(extra)}" if extra else ""
 
 
 def _exec(cmd: list[str], commands: list[str], dry_run: bool, background: bool = False, check: bool = True):
@@ -176,6 +193,8 @@ class Executor:
         self.commands: list[str] = []
         # The compose project that currently owns the host ports (API and Prometheus).
         self._active: Compose | None = None
+        # Runs whose existing record is replaced (``sweep run --rerun``).
+        self._rerun: frozenset[str] = frozenset()
 
     def _sleep(self, seconds: float) -> None:
         if not self.dry_run:
@@ -220,6 +239,13 @@ class Executor:
             f"(docker compose -p cjepa-{sid} down -v) and resume the sweep."
         )
 
+    def _write_record(self, rec: ExperimentRecord) -> None:
+        """Write a run's record. For a rerun the old record is archived only now, when its
+        replacement is ready, so an aborted or limited sweep leaves it active."""
+        if rec.run_id in self._rerun:
+            self.supersede(rec.run_id)
+        write_records([rec], self.out_dir / "records" / f"{rec.run_id}.parquet")
+
     def supersede(self, run_id: str) -> None:
         """Move a run's record to records/superseded/ so the run can be done again
         without losing the old row."""
@@ -231,11 +257,12 @@ class Executor:
             os.replace(f, dest / f"{run_id}.{stamp}.parquet")
 
     def run_all(self, runs: list[PlannedRun], rerun: frozenset[str] = frozenset()) -> None:
-        """Run what has no record yet. Run ids in ``rerun`` are done again even if they
-        have one; their old record is kept under records/superseded/."""
-        for run_id in sorted(rerun):
-            self.supersede(run_id)
-        done = self.done_run_ids()
+        """Run what has no record yet. Runs in ``rerun`` are done again even if they have
+        one. An old record stays active until its replacement is written; then it moves to
+        records/superseded/ (see run_one). Ids in ``rerun`` but not in ``runs`` (cut by
+        --limit, say) are left alone."""
+        self._rerun = frozenset(rerun) & {r.run_id for r in runs}
+        done = self.done_run_ids() - self._rerun
         built: set[str] = set()
         try:
             for r in runs:
@@ -314,7 +341,7 @@ class Executor:
             ids0 = c0.container_ids()
             for comp in sorted(touched):
                 c1.run("up", "-d", "--no-deps", "--force-recreate", "--wait", comp)
-            extra_recreated = also_recreated(ids0, c1.container_ids(), set(touched))
+            extra_recreated = also_recreated(ids0, c1.container_ids(), set(touched)) if touched else []
 
             self._sleep(p.settle_s)
             a0 = utcnow()
@@ -368,8 +395,7 @@ class Executor:
             status, notes = RunStatus.failed, f"{type(e).__name__}: {e}"[:500]
             before = after = None
         else:
-            if extra_recreated:
-                notes = "; ".join(filter(None, [notes, f"also recreated: {', '.join(extra_recreated)}"]))
+            notes = "; ".join(filter(None, [notes, recreation_note(extra_recreated)]))
 
         rec = ExperimentRecord(
             run_id=r.run_id,
@@ -391,7 +417,7 @@ class Executor:
             lab_git_sha=self.git_sha,
             notes=notes,
         )
-        write_records([rec], self.out_dir / "records" / f"{r.run_id}.parquet")
+        self._write_record(rec)
         if teardown_error is not None:
             raise teardown_error
         return rec

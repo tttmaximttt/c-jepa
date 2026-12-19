@@ -8,7 +8,13 @@ import pytest
 
 from cjepa.runner import execute
 from cjepa.runner.collect import k6_coverage_ok, k6_stale_address_errors, k6_window_metrics
-from cjepa.runner.execute import Compose, Executor, also_recreated, parse_container_ids
+from cjepa.runner.execute import (
+    Compose,
+    Executor,
+    also_recreated,
+    parse_container_ids,
+    recreation_note,
+)
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 T1 = T0 + timedelta(seconds=60)
@@ -77,6 +83,25 @@ def test_also_recreated_names_untouched_services_with_new_containers():
     assert also_recreated(before, dict(before, postgres="p2"), {"postgres"}) == []
 
 
+def test_also_recreated_needs_both_snapshots():
+    # Review: an empty or failed second snapshot must not report every service.
+    before = {"api": "a1", "orders": "o1", "postgres": "p1"}
+    assert also_recreated(before, {"postgres": "p2"}, {"postgres"}) == []  # missing != recreated
+    assert also_recreated(before, None, {"postgres"}) is None
+    assert also_recreated(None, before, {"postgres"}) is None
+    assert recreation_note(None) == "recreation check unavailable"
+    assert recreation_note([]) == ""
+    assert recreation_note(["api"]) == "also recreated: api"
+
+
+def test_failed_ps_gives_no_snapshot(tmp_path, monkeypatch):
+    class Failed:
+        returncode, stdout = 125, ""
+
+    monkeypatch.setattr(execute.subprocess, "run", lambda *a, **k: Failed())
+    assert Compose("shop", tmp_path / "x.env").container_ids() is None
+
+
 def test_rerun_supersedes_old_record(tiny_spec, tiny_records, tmp_path):
     from cjepa.schema.parquet import write_records
 
@@ -116,7 +141,7 @@ def test_container_ids_use_the_compose_project_name(sid, tmp_path, monkeypatch):
     ps = f"aaa cjepa-{sid}_api_1\nbbb cjepa-{sid}_postgres_1\nccc {sid}_stray_1\n"
 
     class Done:
-        stdout = ps
+        returncode, stdout = 0, ps
 
     monkeypatch.setattr(execute.subprocess, "run", lambda *a, **k: Done())
     ids = Compose(sid, tmp_path / "x.env").container_ids()
@@ -136,3 +161,58 @@ def test_read_records_skips_superseded(tiny_spec, tiny_records, tmp_path):
     # A superseded file can still be read on its own.
     old = next((tmp_path / "records" / "superseded").glob("*.parquet"))
     assert read_records(old)[0].run_id == b.run_id
+
+
+def _plan_with_records(tiny_spec, tiny_records, tmp_path, n=2):
+    from cjepa.runner.sweep import plan_sweep
+    from cjepa.schema.parquet import write_records
+
+    runs = plan_sweep(tiny_spec)[:n]
+    recs = [tiny_records[i].model_copy(update={"run_id": r.run_id}) for i, r in enumerate(runs)]
+    for rec in recs:
+        write_records([rec], tmp_path / "records" / f"{rec.run_id}.parquet")
+    return runs, recs
+
+
+def _superseded(tmp_path):
+    return sorted(f.name.split(".")[0] for f in (tmp_path / "records" / "superseded").glob("*.parquet"))
+
+
+def test_rerun_with_limit_leaves_unselected_record_active(tiny_spec, tiny_records, tmp_path, monkeypatch):
+    # Review: `--rerun A B --limit 1` archived B too, so a resume would run it again.
+    from cjepa.schema.parquet import read_records
+
+    (a, b), (rec_a, _) = _plan_with_records(tiny_spec, tiny_records, tmp_path)
+    ex = Executor(tiny_spec, tmp_path)
+    monkeypatch.setattr(ex, "_compose", lambda *a_, **k: type("C", (), {"run": lambda *x, **y: None})())
+    monkeypatch.setattr(ex, "run_one", lambda r: ex._write_record(rec_a.model_copy(update={"notes": "new"})))
+    ex.run_all([a], rerun=frozenset({a.run_id, b.run_id}))
+    assert _superseded(tmp_path) == [a.run_id]
+    active = {r.run_id: r for r in read_records(tmp_path / "records")}
+    assert set(active) == {a.run_id, b.run_id} and active[a.run_id].notes == "new"
+    assert b.run_id in ex.done_run_ids()
+
+
+def test_aborted_rerun_archives_nothing(tiny_spec, tiny_records, tmp_path, monkeypatch):
+    # Review: a build failure must not remove the queued records from the dataset.
+    (a, b), _ = _plan_with_records(tiny_spec, tiny_records, tmp_path)
+    ex = Executor(tiny_spec, tmp_path)
+
+    def boom(*a_, **k):
+        raise RuntimeError("build failed")
+
+    monkeypatch.setattr(ex, "_compose", lambda *a_, **k: type("C", (), {"run": boom})())
+    with pytest.raises(RuntimeError):
+        ex.run_all([a, b], rerun=frozenset({a.run_id, b.run_id}))
+    assert _superseded(tmp_path) == []
+    assert ex.done_run_ids() == {a.run_id, b.run_id}
+
+
+def test_dry_run_rerun_previews_commands_without_moving(tiny_spec, tiny_records, tmp_path):
+    # Review: `--dry-run --rerun A` skipped A because its record was still "done".
+    (a, _), _ = _plan_with_records(tiny_spec, tiny_records, tmp_path, n=2)
+    ex = Executor(tiny_spec, tmp_path, dry_run=True)
+    ex.run_all([a], rerun=frozenset({a.run_id}))
+    assert any("k6" in c and a.run_id in c for c in ex.commands)
+    assert _superseded(tmp_path) == []
+    assert (tmp_path / "records" / f"{a.run_id}.parquet").exists()
