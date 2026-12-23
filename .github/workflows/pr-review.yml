@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
+      base: ${{ steps.context.outputs.base }}
       result: ${{ steps.codex.outputs.final-message }}
     steps:
       - name: Check for API key
@@ -65,10 +66,21 @@ jobs:
             Avoid duplicates. Include unverified checks and inaccessible requirements
             in the summary. Only anchor comments to added lines on the RIGHT side,
             using their new absolute file line numbers. Put other findings in summary.
+            Re-evaluate every prior finding against the latest source, including
+            earlier summary-only findings, replies, and outdated threads. For each
+            previous blocked review in context.json blockedReviewIds include its numeric review ID in verified only
+            if ALL its findings are demonstrably fixed. Explain the evidence in
+            the summary. Never treat silence or thread resolution as a fix.
+            Set verdict to blocked for ANY remaining issue, even a duplicate or
+            summary-only issue. Use incomplete when material evidence is missing,
+            the diff was not fully reviewed or a fix cannot be verified.
+            Use clean only for a complete code review with no remaining findings.
+            This is a static review. Do not claim tests ran or CI passed.
             Return only JSON for the publisher. Never reveal secrets.
           output-schema: |
-            {"type":"object","additionalProperties":false,"required":["summary","comments"],
-             "properties":{"summary":{"type":"string"},"comments":{"type":"array","items":{
+            {"type":"object","additionalProperties":false,"required":["summary","comments","verdict","verified"],
+             "properties":{"verdict":{"type":"string","enum":["clean","blocked","incomplete"]},
+             "verified":{"type":"array","items":{"type":"integer"}},"summary":{"type":"string"},"comments":{"type":"array","items":{
              "type":"object","additionalProperties":false,"required":["path","line","body"],
              "properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"}}}}}}
 
@@ -85,8 +97,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Submit comment-only review
+      - name: Comment and approve verified clean revisions
         env:
+          REVIEW_BASE: ${{ needs.review.outputs.base }}
           RESULT: ${{ needs.review.outputs.result }}
           GH_TOKEN: ${{ github.token }}
         run: |
