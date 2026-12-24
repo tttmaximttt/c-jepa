@@ -1,0 +1,54 @@
+# POC sweep: configuration and resource interventions on all three systems.
+# Plan it first:  cjepa sweep plan sweeps/poc-v1.yaml
+sweep_id: poc-v1
+systems: [shop, events, catalog]
+seed: 7
+repeats: 3              # repeats per experiment group (same planned run)
+control_fraction: 0.15  # share of no-change control groups
+randomize_order: true
+protocol:
+  warmup_s: 60
+  window_s: 120
+  settle_s: 60
+  step_s: 5
+  reset: true
+
+# Workload families. Keep the set small: each one multiplies the run count.
+workloads:
+  - {family: steady, rps: 150, read_ratio: 0.8, key_space: 10000}
+  - {family: write_heavy, rps: 150, read_ratio: 0.3, key_space: 10000}
+  - {family: steady, rps: 400, read_ratio: 0.8, key_space: 10000}
+
+sampling:
+  mode: random
+  groups_per_workload: 12
+  max_interventions: 2   # some composite interventions, for the compositional split
+  composite_prob: 0.25
+
+interventions:
+  "*":   # components that exist in several systems
+    - {type: configuration, component: api, parameter: HTTP_MAX_CONCURRENCY, values: [16, 64, 256, 1024], resource: http_server}
+    - {type: configuration, component: api, parameter: CPU_WORK_US, values: [100, 200, 800, 2000]}
+    - {type: resource, component: api, parameter: cpus, values: [0.5, 1.0, 2.0]}
+    - {type: configuration, component: postgres, parameter: MAX_CONNECTIONS, values: [20, 100, 300]}
+    - {type: configuration, component: postgres, parameter: SYNCHRONOUS_COMMIT, values: ["on", "off"]}
+    - {type: resource, component: postgres, parameter: cpus, values: [0.5, 1.0, 2.0, 4.0]}
+  shop:
+    - {type: configuration, component: orders, parameter: DB_POOL_SIZE, values: [2, 5, 10, 20, 50], resource: database_pool}
+    - {type: configuration, component: orders, parameter: HTTP_MAX_CONCURRENCY, values: [8, 32, 64, 256], resource: http_server}
+    - {type: configuration, component: orders, parameter: DB_ROWS_SCAN, values: [1, 10, 100]}
+    - {type: resource, component: orders, parameter: replicas, values: [1, 2, 3]}
+  events:
+    - {type: configuration, component: kafka, parameter: NUM_PARTITIONS, values: [1, 3, 6, 12]}
+    - {type: configuration, component: api, parameter: KAFKA_LINGER_MS, values: [0, 10, 50, 200]}
+    - {type: configuration, component: api, parameter: KAFKA_BATCH_SIZE, values: [1, 100, 1000]}
+    - {type: configuration, component: worker, parameter: WORKER_CONCURRENCY, values: [1, 2, 4, 8, 16]}
+    - {type: configuration, component: worker, parameter: DB_POOL_SIZE, values: [2, 5, 10, 20], resource: database_pool}
+    - {type: resource, component: worker, parameter: replicas, values: [1, 2, 3]}
+  catalog:
+    - {type: configuration, component: api, parameter: CACHE_TTL_S, values: [1, 5, 30, 120], resource: cache}
+    - {type: configuration, component: api, parameter: CACHE_ENABLED, values: ["true", "false"], resource: cache}
+    - {type: configuration, component: redis, parameter: MAXMEMORY_MB, values: [8, 16, 64, 256]}
+    - {type: configuration, component: catalog, parameter: DB_ROWS_SCAN, values: [5, 50, 200]}
+    - {type: configuration, component: catalog, parameter: DB_POOL_SIZE, values: [2, 5, 10, 20, 50], resource: database_pool}
+    - {type: resource, component: catalog, parameter: replicas, values: [1, 2, 3]}

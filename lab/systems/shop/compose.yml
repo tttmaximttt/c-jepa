@@ -1,0 +1,36 @@
+name: cjepa-shop
+include:
+  - ../../common/compose.yml
+
+x-service: &service
+  build: ../../service
+  image: cjepa-service:dev
+  depends_on:
+    postgres: {condition: service_healthy}
+
+services:
+  api:
+    <<: *service
+    ports: ["${LAB_BIND_ADDR:-127.0.0.1}:${LAB_API_PORT:-8080}:8080"]  # localhost only unless LAB_BIND_ADDR is set; LAB_API_PORT moves the host port
+    cpus: ${API_CPUS:?}
+    mem_limit: ${API_MEM_MB:?}m
+    environment:
+      SERVICE_NAME: api
+      DOWNSTREAM_URLS: http://orders:8080/work
+      HTTP_MAX_CONCURRENCY: ${API_HTTP_MAX_CONCURRENCY:?}
+      HTTP_CLIENT_MAX_CONNS: ${API_HTTP_CLIENT_MAX_CONNS:?}
+      CPU_WORK_US: ${API_CPU_WORK_US:?}
+
+  orders:
+    <<: *service
+    cpus: ${ORDERS_CPUS:?}
+    mem_limit: ${ORDERS_MEM_MB:?}m
+    deploy:
+      replicas: ${ORDERS_REPLICAS:?}
+    environment:
+      SERVICE_NAME: orders
+      PG_DSN: postgres://cjepa:cjepa@postgres:5432/cjepa
+      HTTP_MAX_CONCURRENCY: ${ORDERS_HTTP_MAX_CONCURRENCY:?}
+      CPU_WORK_US: ${ORDERS_CPU_WORK_US:?}
+      DB_POOL_SIZE: ${ORDERS_DB_POOL_SIZE:?}
+      DB_ROWS_SCAN: ${ORDERS_DB_ROWS_SCAN:?}

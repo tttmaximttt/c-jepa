@@ -1,0 +1,17 @@
+# Podman compatibility for cAdvisor (container CPU/memory metrics).
+# Use with:  export CJEPA_CONTAINER_CLI=podman CJEPA_COMPOSE_OVERRIDES=common/podman.override.yml
+# Needs a *rootful* Podman machine (`podman machine inspect` -> Rootful: true); under
+# rootless Podman cAdvisor cannot see container cgroups or names.
+services:
+  cadvisor:
+    volumes: !override
+      - /:/rootfs:ro
+      - /sys:/sys:ro
+      - /dev/disk/:/dev/disk:ro
+      - /var/lib/containers:/var/lib/containers:ro
+      - /run/podman/podman.sock:/run/podman/podman.sock:ro
+    command: !override
+      - --podman=unix:///run/podman/podman.sock
+      - --docker_only=false
+      - --housekeeping_interval=2s
+      - --store_container_labels=true
