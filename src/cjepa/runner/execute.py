@@ -17,6 +17,7 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -241,25 +242,37 @@ class Executor:
 
     def _write_record(self, rec: ExperimentRecord) -> None:
         """Write a run's record. For a rerun the old record is archived only now, when its
-        replacement is ready, so an aborted or limited sweep leaves it active."""
-        if rec.run_id in self._rerun:
-            self.supersede(rec.run_id)
-        write_records([rec], self.out_dir / "records" / f"{rec.run_id}.parquet")
+        replacement is ready, and stays active until the new file atomically replaces it.
+        If the write fails, the old record is still active and nothing is archived."""
+        archived = self.supersede(rec.run_id) if rec.run_id in self._rerun else None
+        try:
+            write_records([rec], self.out_dir / "records" / f"{rec.run_id}.parquet")
+        except BaseException:
+            if archived is not None:
+                archived.unlink(missing_ok=True)
+            raise
 
-    def supersede(self, run_id: str) -> None:
-        """Move a run's record to records/superseded/ so the run can be done again
-        without losing the old row."""
+    def supersede(self, run_id: str) -> Path | None:
+        """Archive a run's record in records/superseded/ so a rerun does not lose the old
+        row. The active file is left in place for write_records() to replace. Returns the
+        archived path, or None if there was nothing to archive."""
         f = self.out_dir / "records" / f"{run_id}.parquet"
-        if f.exists() and not self.dry_run:
-            dest = self.out_dir / "records" / SUPERSEDED_DIR
-            dest.mkdir(parents=True, exist_ok=True)
-            stamp = utcnow().strftime("%Y%m%dT%H%M%SZ")
-            os.replace(f, dest / f"{run_id}.{stamp}.parquet")
+        if self.dry_run or not f.exists():
+            return None
+        dest = self.out_dir / "records" / SUPERSEDED_DIR
+        dest.mkdir(parents=True, exist_ok=True)
+        archived = dest / f"{run_id}.{utcnow().strftime('%Y%m%dT%H%M%S%fZ')}.parquet"
+        try:
+            shutil.copy2(f, archived)
+        except BaseException:
+            archived.unlink(missing_ok=True)
+            raise
+        return archived
 
     def run_all(self, runs: list[PlannedRun], rerun: frozenset[str] = frozenset()) -> None:
         """Run what has no record yet. Runs in ``rerun`` are done again even if they have
-        one. An old record stays active until its replacement is written; then it moves to
-        records/superseded/ (see run_one). Ids in ``rerun`` but not in ``runs`` (cut by
+        one. An old record stays active until its replacement is written, and a copy is kept in
+        records/superseded/ (see _write_record). Ids in ``rerun`` but not in ``runs`` (cut by
         --limit, say) are left alone."""
         self._rerun = frozenset(rerun) & {r.run_id for r in runs}
         done = self.done_run_ids() - self._rerun

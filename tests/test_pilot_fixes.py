@@ -110,7 +110,7 @@ def test_rerun_supersedes_old_record(tiny_spec, tiny_records, tmp_path):
     ex = Executor(tiny_spec, tmp_path)
     assert rec.run_id in ex.done_run_ids()
     ex.supersede(rec.run_id)
-    assert rec.run_id not in ex.done_run_ids()
+    assert rec.run_id in ex.done_run_ids()  # active until the replacement is written
     assert len(list((tmp_path / "records" / "superseded").glob(f"{rec.run_id}.*.parquet"))) == 1
 
 
@@ -206,6 +206,33 @@ def test_aborted_rerun_archives_nothing(tiny_spec, tiny_records, tmp_path, monke
         ex.run_all([a, b], rerun=frozenset({a.run_id, b.run_id}))
     assert _superseded(tmp_path) == []
     assert ex.done_run_ids() == {a.run_id, b.run_id}
+
+
+@pytest.mark.parametrize("fail_at", ["write", "archive"])
+def test_failed_rerun_write_keeps_old_record_active(fail_at, tiny_spec, tiny_records, tmp_path,
+                                                    monkeypatch):
+    # Review: the old record was moved away before its replacement was written, so a full
+    # disk dropped it from the dataset and made resume run it again.
+    from cjepa.schema import parquet
+
+    (a, _), (rec_a, _) = _plan_with_records(tiny_spec, tiny_records, tmp_path)
+    before = parquet.read_records(tmp_path / "records")
+    ex = Executor(tiny_spec, tmp_path)
+    ex._rerun = frozenset({a.run_id})
+
+    def full_disk(src, dst, *a_, **k):
+        Path(dst).write_bytes(b"partial")
+        raise OSError("no space left on device")
+
+    if fail_at == "write":
+        monkeypatch.setattr(parquet.pq, "write_table", lambda table, dst: full_disk(table, dst))
+    else:
+        monkeypatch.setattr(execute.shutil, "copy2", full_disk)
+    with pytest.raises(OSError, match="no space"):
+        ex._write_record(rec_a.model_copy(update={"notes": "new"}))
+    assert parquet.read_records(tmp_path / "records") == before
+    assert a.run_id in ex.done_run_ids()
+    assert _superseded(tmp_path) == []
 
 
 def test_dry_run_rerun_previews_commands_without_moving(tiny_spec, tiny_records, tmp_path):
