@@ -167,10 +167,18 @@ def write_records(records: Iterable[ExperimentRecord], path: str | Path) -> None
             tmp.unlink()
 
 
+SUPERSEDED_DIR = "superseded"
+
+
 def read_records(path: str | Path) -> list[ExperimentRecord]:
-    """Read one file or every ``*.parquet`` under a directory."""
+    """Read one file or every ``*.parquet`` under a directory, except old records kept
+    under a ``superseded/`` folder (``sweep run --rerun`` moves replaced runs there)."""
     path = Path(path)
-    files = sorted(path.rglob("*.parquet")) if path.is_dir() else [path]
+    if path.is_dir():
+        files = sorted(f for f in path.rglob("*.parquet")
+                       if SUPERSEDED_DIR not in f.relative_to(path).parts)
+    else:
+        files = [path]
     out: list[ExperimentRecord] = []
     for f in files:
         out.extend(row_to_record(r) for r in pq.read_table(f, schema=ARROW_SCHEMA).to_pylist())

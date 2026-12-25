@@ -27,6 +27,10 @@ export const options = {
   scenarios: { load: buildScenario({ family: FAMILY, rps: RPS, profileS: PROFILE_S, totalS: DURATION_S }) },
   summaryTrendStats: ["avg", "p(50)", "p(95)", "p(99)", "max"],
   discardResponseBodies: true,
+  // Re-resolve service names on every new connection. k6's default caches DNS for 5
+  // minutes, so after a recreate (new container IP) it kept dialing the old address and
+  // the after-window filled with dial timeouts.
+  dns: { ttl: "0", select: "first", policy: "preferIPv4" },
 };
 
 export default function () {

@@ -188,12 +188,43 @@ def collect_state(
     )
 
 
-def _read_k6(csv_path: Path):
+def _read_k6(csv_path: Path, extra: tuple[str, ...] = ()):
     import pandas as pd
 
+    cols = ["metric_name", "timestamp", "metric_value", *extra]
     opener = gzip.open if csv_path.suffix == ".gz" else open
     with opener(csv_path, "rt") as f:
-        return pd.read_csv(f, usecols=["metric_name", "timestamp", "metric_value"])
+        # Columns k6 did not write (older versions) are read as all-missing.
+        df = pd.read_csv(f, usecols=lambda c: c in cols)
+    for c in cols:
+        if c not in df.columns:
+            df[c] = np.nan
+    return df
+
+
+# k6 error codes that mean the load generator could not reach the address it resolved:
+# DNS failures (1100-1199) and dial timeouts (1211). After a container is recreated these
+# come from a stale address on the client side, not from the system under test.
+# Refused (1212) and reset (1220) connections are left out: a crashing service causes
+# them, and that is a real effect of the intervention.
+STALE_ADDRESS_CODES = frozenset({*range(1100, 1200), 1211})
+
+
+def k6_stale_address_errors(csv_path: Path, start: datetime, end: datetime) -> tuple[int, int]:
+    """(requests that failed with a DNS error or dial timeout, all requests) in [start, end)."""
+    if not csv_path.exists():
+        return 0, 0
+    df = _read_k6(csv_path, extra=("error_code",))
+    t0, t1 = start.timestamp(), end.timestamp()
+    reqs = df[(df.metric_name == "http_reqs") & (df.timestamp >= t0) & (df.timestamp < t1)]
+    codes = _numeric(reqs.error_code)
+    return int(np.isin(codes, list(STALE_ADDRESS_CODES)).sum()), len(reqs)
+
+
+def _numeric(s):
+    import pandas as pd
+
+    return pd.to_numeric(s, errors="coerce").to_numpy(dtype=float)
 
 
 def k6_coverage_ok(csv_path: Path, start: datetime, end: datetime, max_gap_s: float = 5.0) -> bool:

@@ -15,7 +15,9 @@ from __future__ import annotations
 import logging
 import os
 import platform
+import re
 import shlex
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -35,13 +37,14 @@ from cjepa.runner.collect import (
     PromClient,
     collect_state,
     k6_coverage_ok,
+    k6_stale_address_errors,
     k6_window_metrics,
     utcnow,
 )
 from cjepa.runner.sweep import PlannedRun, SweepSpec
 from cjepa.schema import observations as M
 from cjepa.schema.experiment import ExperimentRecord, Protocol, RunStatus
-from cjepa.schema.parquet import write_records
+from cjepa.schema.parquet import SUPERSEDED_DIR, write_records
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +54,9 @@ MAX_BEFORE_RPS_CV = 0.15
 # so slow recreations can never end the load early.
 K6_MAX_EXTRA_S = 1800
 K6_OK_EXIT_CODES = (0, 99, 105)  # ok, thresholds crossed, stopped by signal
+# Share of a window's requests that may fail with a DNS error or dial timeout before the
+# run is marked incomplete (the client was dialing a stale address, see collect.py).
+MAX_STALE_ADDRESS_FRAC = 0.001
 TEARDOWN_ATTEMPTS = 3
 TEARDOWN_RETRY_S = 5.0
 
@@ -101,6 +107,60 @@ class Compose:
     def run(self, *args: str, background: bool = False, check: bool = True) -> subprocess.Popen | None:
         return _exec(self._base() + list(args), self.commands, self.dry_run, background, check)
 
+    def container_ids(self) -> dict[str, str] | None:
+        """Service name -> container id for this project's containers, or None when the
+        snapshot could not be taken. Docker names containers ``<project>-<service>-1``,
+        podman-compose ``<project>_<service>_1``."""
+        if self.dry_run:
+            return {}
+        try:
+            res = subprocess.run(
+                [container_cli(), "ps", "-a", "--format", "{{.ID}} {{.Names}}"],
+                capture_output=True, text=True, check=False,
+            )
+        except OSError:
+            return None
+        if res.returncode != 0:
+            return None
+        return parse_container_ids(res.stdout, project_name(self.system_id))
+
+
+def project_name(system_id: str) -> str:
+    """The compose project: the top-level ``name:`` of the system's compose file
+    (``cjepa-<system>``), else the file's directory, as compose itself does."""
+    import yaml
+
+    f = compose_file(system_id)
+    name = (yaml.safe_load(Path(f).read_text()) or {}).get("name")
+    return str(name) if name else Path(f).parent.name
+
+
+def parse_container_ids(ps_output: str, project: str) -> dict[str, str]:
+    pat = re.compile(rf"^{re.escape(project)}[-_](.+)[-_]\d+$")
+    ids: dict[str, str] = {}
+    for line in ps_output.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and (m := pat.match(parts[1])):
+            ids[m.group(1)] = parts[0]
+    return ids
+
+
+def also_recreated(before: dict[str, str] | None, after: dict[str, str] | None,
+                   touched: set[str]) -> list[str] | None:
+    """Services that were not touched but got a new container. ``--no-deps`` should prevent
+    this; podman-compose ignores it and recreates dependents too. Only services present in
+    both snapshots with different ids count. None when either snapshot is unavailable."""
+    if before is None or after is None:
+        return None
+    return sorted(s for s, cid in before.items()
+                  if s not in touched and s in after and after[s] != cid)
+
+
+def recreation_note(extra: list[str] | None) -> str:
+    if extra is None:
+        return "recreation check unavailable"
+    return f"also recreated: {', '.join(extra)}" if extra else ""
+
 
 def _exec(cmd: list[str], commands: list[str], dry_run: bool, background: bool = False, check: bool = True):
     commands.append(shlex.join(cmd))
@@ -134,6 +194,8 @@ class Executor:
         self.commands: list[str] = []
         # The compose project that currently owns the host ports (API and Prometheus).
         self._active: Compose | None = None
+        # Runs whose existing record is replaced (``sweep run --rerun``).
+        self._rerun: frozenset[str] = frozenset()
 
     def _sleep(self, seconds: float) -> None:
         if not self.dry_run:
@@ -178,8 +240,42 @@ class Executor:
             f"(docker compose -p cjepa-{sid} down -v) and resume the sweep."
         )
 
-    def run_all(self, runs: list[PlannedRun]) -> None:
-        done = self.done_run_ids()
+    def _write_record(self, rec: ExperimentRecord) -> None:
+        """Write a run's record. For a rerun the old record is archived only now, when its
+        replacement is ready, and stays active until the new file atomically replaces it.
+        If the write fails, the old record is still active and nothing is archived."""
+        archived = self.supersede(rec.run_id) if rec.run_id in self._rerun else None
+        try:
+            write_records([rec], self.out_dir / "records" / f"{rec.run_id}.parquet")
+        except BaseException:
+            if archived is not None:
+                archived.unlink(missing_ok=True)
+            raise
+
+    def supersede(self, run_id: str) -> Path | None:
+        """Archive a run's record in records/superseded/ so a rerun does not lose the old
+        row. The active file is left in place for write_records() to replace. Returns the
+        archived path, or None if there was nothing to archive."""
+        f = self.out_dir / "records" / f"{run_id}.parquet"
+        if self.dry_run or not f.exists():
+            return None
+        dest = self.out_dir / "records" / SUPERSEDED_DIR
+        dest.mkdir(parents=True, exist_ok=True)
+        archived = dest / f"{run_id}.{utcnow().strftime('%Y%m%dT%H%M%S%fZ')}.parquet"
+        try:
+            shutil.copy2(f, archived)
+        except BaseException:
+            archived.unlink(missing_ok=True)
+            raise
+        return archived
+
+    def run_all(self, runs: list[PlannedRun], rerun: frozenset[str] = frozenset()) -> None:
+        """Run what has no record yet. Runs in ``rerun`` are done again even if they have
+        one. An old record stays active until its replacement is written, and a copy is kept in
+        records/superseded/ (see _write_record). Ids in ``rerun`` but not in ``runs`` (cut by
+        --limit, say) are left alone."""
+        self._rerun = frozenset(rerun) & {r.run_id for r in runs}
+        done = self.done_run_ids() - self._rerun
         built: set[str] = set()
         try:
             for r in runs:
@@ -255,8 +351,10 @@ class Executor:
             ts = utcnow()
             for iv in r.interventions:
                 iv.timestamp = ts
+            ids0 = c0.container_ids()
             for comp in sorted(touched):
                 c1.run("up", "-d", "--no-deps", "--force-recreate", "--wait", comp)
+            extra_recreated = also_recreated(ids0, c1.container_ids(), set(touched)) if touched else []
 
             self._sleep(p.settle_s)
             a0 = utcnow()
@@ -278,11 +376,17 @@ class Executor:
             before = collect_state(self.prom, system, b0, b1, p.step_s, k6_window_metrics(csv, b0, b1))
             after = collect_state(self.prom, system, a0, a1, p.step_s, k6_window_metrics(csv, a0, a1))
             rec_missing = _missing_entry_metrics(system, before, after)
-            if gaps or rec_missing:
+            stale = []
+            for w, (t0, t1) in {"before": (b0, b1), "after": (a0, a1)}.items():
+                n_bad, n = k6_stale_address_errors(csv, t0, t1)
+                if n and n_bad / n > MAX_STALE_ADDRESS_FRAC:
+                    stale.append(f"{w} {n_bad}/{n}")
+            if gaps or rec_missing or stale:
                 status = RunStatus.incomplete
                 notes = "; ".join(
                     ([f"load not covering {', '.join(gaps)} window"] if gaps else [])
                     + ([f"missing {', '.join(rec_missing)}"] if rec_missing else [])
+                    + ([f"k6 dns/dial-timeout errors ({', '.join(stale)})"] if stale else [])
                 )
             else:
                 rps = next((cs.series.get(M.RPS) for cs in before.components
@@ -303,6 +407,8 @@ class Executor:
                 raise
             status, notes = RunStatus.failed, f"{type(e).__name__}: {e}"[:500]
             before = after = None
+        else:
+            notes = "; ".join(filter(None, [notes, recreation_note(extra_recreated)]))
 
         rec = ExperimentRecord(
             run_id=r.run_id,
@@ -324,7 +430,7 @@ class Executor:
             lab_git_sha=self.git_sha,
             notes=notes,
         )
-        write_records([rec], self.out_dir / "records" / f"{r.run_id}.parquet")
+        self._write_record(rec)
         if teardown_error is not None:
             raise teardown_error
         return rec

@@ -230,7 +230,7 @@ def test_cli_passes_prometheus_through(tiny_spec, tmp_path, monkeypatch):
             super().__init__(*a, **k)
             seen["url"] = self.prom_url
 
-        def run_all(self, runs):
+        def run_all(self, runs, rerun=frozenset()):
             pass
 
     monkeypatch.setattr(ex_mod, "Executor", Spy)
